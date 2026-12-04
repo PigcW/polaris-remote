@@ -161,6 +161,7 @@ function boostVideoSdpBitrate(
 
 export class WebRTCSessionManager {
   private pc: RTCPeerConnection | null = null
+  private loopbackSenderPc: RTCPeerConnection | null = null
   private channels = new Map<string, RTCDataChannel>()
   private localStream: MediaStream | null = null
   private pendingHostStream: MediaStream | null = null
@@ -1188,6 +1189,7 @@ export class WebRTCSessionManager {
     const lanOnly = isLanUrl(this.signaling.getUrl())
     const sender = new RTCPeerConnection(getRtcConfig(lanOnly))
     const receiver = new RTCPeerConnection(getRtcConfig(lanOnly))
+    this.loopbackSenderPc = sender
     this.pc = receiver
 
     this.bindDataChannel(receiver.createDataChannel(STREAMER_CHANNELS.CONTROL, { ordered: true }))
@@ -2009,6 +2011,10 @@ export class WebRTCSessionManager {
     if (this.pc) {
       this.pc.close()
       this.pc = null
+    }
+    if (this.loopbackSenderPc) {
+      this.loopbackSenderPc.close()
+      this.loopbackSenderPc = null
     }
     if (this.localStream) {
       this.localStream.getTracks().forEach((t) => t.stop())

@@ -56,6 +56,7 @@ export declare const ERROR_CODES: {
   readonly PORT_SELF_LOOP: 'PORT_SELF_LOOP'
   readonly PORT_REFUSED: 'PORT_REFUSED'
   readonly LOCAL_ACTION_FAILED: 'LOCAL_ACTION_FAILED'
+  readonly SELF_CONNECTION_FORBIDDEN: 'SELF_CONNECTION_FORBIDDEN'
 }
 
 export declare const WS_TYPES: Record<string, string>

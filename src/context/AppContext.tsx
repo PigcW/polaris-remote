@@ -1342,8 +1342,10 @@ export const AppProvider: React.FC<{
       } else {
         closed.runtime.rtc.cleanup()
       }
-      if (!nextActive) {
+      if (closed.session.isLoopback || !nextActive) {
         window.easyRemoteNative?.setWindowContentProtection?.(false).catch(() => {})
+      }
+      if (!nextActive) {
         closeSessionFsm(options?.reason || 'session_closed')
       }
       syncActiveSlotToUi()
@@ -3869,9 +3871,20 @@ export const AppProvider: React.FC<{
     []
   )
 
+  const isSelfDeviceTarget = useCallback(
+    (target: { isLocal?: boolean; clientId?: string; codeId?: string } | null | undefined) => {
+      if (!target) return false
+      if (target.isLocal) return true
+      if (target.clientId && target.clientId === clientId) return true
+      const cleanLocal = String(localCodeId || '').replace(/\s+/g, '')
+      const cleanTarget = String(target.codeId || '').replace(/\s+/g, '')
+      return Boolean(cleanLocal && cleanTarget && cleanLocal === cleanTarget)
+    },
+    [clientId, localCodeId]
+  )
+
   const sendControlInput = useCallback((payload: Record<string, unknown>) => {
-    if (activeSession?.isLoopback && window.easyRemoteNative) {
-      window.easyRemoteNative.injectInput(payload)
+    if (activeSession?.isLoopback) {
       return
     }
     rtcRef.current?.sendControl(payload)
@@ -3997,11 +4010,11 @@ export const AppProvider: React.FC<{
       deviceId: localDev.id,
       isRealStream: true,
       isLoopback: true,
-      deviceName: `${localDev.name} (实时串流自测)`,
+      deviceName: `${localDev.name} (本机只读自测)`,
       deviceOs: localDev.os,
-      mode: 'control',
+      mode: 'view',
       minimized: false,
-      fullscreen: true,
+      fullscreen: false,
       toolbarExpanded: !detectMobileController(),
       quality: 'hd',
       fps: 60,
@@ -4060,7 +4073,7 @@ export const AppProvider: React.FC<{
     try {
       await window.easyRemoteNative?.setWindowContentProtection?.(true).catch(() => {})
       await runtime.rtc.startLocalLoopback()
-      pushToast('success', 'WebRTC 本机实时采集与编码通道已打通')
+      pushToast('success', '本机只读采集预览已启动（为防递归死循环已禁用键鼠回传）')
     } catch (err: any) {
       await window.easyRemoteNative?.setWindowContentProtection?.(false).catch(() => {})
       teardownControllerSlot(sessionId, { reason: 'loopback_failed' })
@@ -4073,6 +4086,10 @@ export const AppProvider: React.FC<{
       device: Device,
       options?: { mode?: 'control' | 'view'; launchAppId?: string; launchAppName?: string; isPartnerAssist?: boolean }
     ) => {
+      if (isSelfDeviceTarget(device)) {
+        pushToast('warning', '当前为本机设备，不支持远程控制自己；如需自测画面请切换「只读观看」')
+        return
+      }
       if (!device.isLivePeer || !device.clientId || !signalingRef.current?.connected) {
         pushToast('warning', '目标设备当前离线或未连接同一信令节点，无法建立真实远控会话')
         return
@@ -4201,6 +4218,7 @@ export const AppProvider: React.FC<{
     },
     [
       createControllerSlotRuntime,
+      isSelfDeviceTarget,
       pushToast,
       settings.defaultAutoLock,
       settings.defaultPrivacyMode,
@@ -4215,6 +4233,11 @@ export const AppProvider: React.FC<{
   const connectByAssistCode = useCallback(
     (codeId: string, assistCode: string, remark?: string) => {
       const cleanId = codeId.replace(/\s+/g, '')
+      const cleanLocalCode = String(localCodeId || '').replace(/\s+/g, '')
+      if (cleanLocalCode && cleanId === cleanLocalCode) {
+        pushToast('warning', '不能输入当前本机设备 ID 远程协助自己')
+        return false
+      }
       const formatted = cleanId.replace(/(\d{3})(?=\d)/g, '$1 ')
       const localAccountId = settingsRef.current.account?.loggedIn
         ? settingsRef.current.account.accountId
@@ -4226,6 +4249,10 @@ export const AppProvider: React.FC<{
       const peerMatch = livePeers.find((p) => p.codeId.replace(/\s+/g, '') === cleanId)
       if (!peerMatch || !peerMatch.clientId) {
         pushToast('error', `未在当前信令节点找到在线设备 ${formatted}，请确认对方在线且接入同一信令节点`)
+        return false
+      }
+      if (isSelfDeviceTarget(peerMatch)) {
+        pushToast('warning', '不能远程协助当前本机设备')
         return false
       }
       const existingSlot = sessionPoolRef.current
@@ -5295,6 +5322,10 @@ export const AppProvider: React.FC<{
 
   const openDesktopInNewWindow = useCallback(
     async (device: Device) => {
+      if (isSelfDeviceTarget(device)) {
+        pushToast('warning', '当前为本机设备，不支持在独立窗口远程控制自己')
+        return
+      }
       const sigUrl = settings.signalingUrl || signalingRef.current?.getUrl() || 'ws://127.0.0.1:9446'
       if (window.easyRemoteNative?.openDesktopWindow) {
         const res = await window.easyRemoteNative.openDesktopWindow({
@@ -5317,11 +5348,15 @@ export const AppProvider: React.FC<{
       url.searchParams.set('signal', sigUrl)
       window.open(url.toString(), `er_desk_${device.clientId || device.id}`, 'width=1280,height=800')
     },
-    [pushToast, settings.signalingUrl]
+    [isSelfDeviceTarget, pushToast, settings.signalingUrl]
   )
 
   const openPipWindow = useCallback(
     async (device: Device, opts?: { aspectRatio?: number }) => {
+      if (isSelfDeviceTarget(device)) {
+        pushToast('warning', '当前为本机设备，不支持悬浮小窗自控')
+        return
+      }
       const sigUrl = settings.signalingUrl || signalingRef.current?.getUrl() || 'ws://127.0.0.1:9446'
       if (window.easyRemoteNative?.openPipWindow) {
         const res = await window.easyRemoteNative.openPipWindow({
@@ -5346,7 +5381,7 @@ export const AppProvider: React.FC<{
       url.searchParams.set('signal', sigUrl)
       window.open(url.toString(), `er_pip_${device.clientId || device.id}`, 'width=480,height=300')
     },
-    [pushToast, settings.signalingUrl]
+    [isSelfDeviceTarget, pushToast, settings.signalingUrl]
   )
 
   // Standalone pop-out desktop window: auto-connect once signaling lists target peer
@@ -5360,8 +5395,12 @@ export const AppProvider: React.FC<{
     )
     if (!target) return
     standaloneStartedRef.current = true
+    if (target.isLocal) {
+      void startLocalLoopbackStream()
+      return
+    }
     startSession(target, { mode: 'control' })
-  }, [devices, signalingConnected, standaloneDesktop, startSession])
+  }, [devices, signalingConnected, standaloneDesktop, startLocalLoopbackStream, startSession])
 
   const startCdpTunnel = useCallback(
     async (deviceId: string, localPort = 9222, remotePort = 9229) => {

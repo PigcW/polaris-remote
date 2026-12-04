@@ -557,7 +557,7 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
 
               <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-white/30 px-2.5 py-1 text-[11px] font-medium text-[var(--er-sky-muted)] dark:bg-white/10">
                 <ArrowUpRight className="h-3 w-3" />
-                <span>点击上方屏幕进入</span>
+                <span>{device.isLocal && launchMode !== 'view' ? '当前本机' : '点击上方屏幕进入'}</span>
               </span>
             </div>
 

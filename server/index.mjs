@@ -29,7 +29,7 @@ import { startDiscoveryBeacon } from './modules/discoveryBeacon.mjs'
 import { loadCommercialExtension } from './modules/commercialExtension.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-let APP_VERSION = '1.0.4'
+let APP_VERSION = '1.0.5'
 try {
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'))
   if (typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -230,6 +230,21 @@ function handleSessionRequest(ws, selfPeer, msg) {
       message: '目标设备不在线或设备 ID 不存在',
     })
     return { ok: false, code: ERROR_CODES.TARGET_OFFLINE }
+  }
+
+  const selfCodeClean = String(selfPeer.codeId || '').replace(/\s+/g, '')
+  const targetCodeClean = String(target.codeId || '').replace(/\s+/g, '')
+  if (
+    target.clientId === selfPeer.clientId ||
+    (selfCodeClean && targetCodeClean && selfCodeClean === targetCodeClean)
+  ) {
+    sendJson(ws, {
+      type: WS_TYPES.SESSION_ERROR,
+      sessionId: msg.sessionId,
+      code: ERROR_CODES.SELF_CONNECTION_FORBIDDEN,
+      message: '不能远控当前本机设备，请选择其他在线设备',
+    })
+    return { ok: false, code: ERROR_CODES.SELF_CONNECTION_FORBIDDEN }
   }
 
   const sameAccount = Boolean(

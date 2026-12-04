@@ -56,6 +56,7 @@ export const ERROR_CODES = {
   PORT_SELF_LOOP: 'PORT_SELF_LOOP',
   PORT_REFUSED: 'PORT_REFUSED',
   LOCAL_ACTION_FAILED: 'LOCAL_ACTION_FAILED',
+  SELF_CONNECTION_FORBIDDEN: 'SELF_CONNECTION_FORBIDDEN',
 }
 
 export const WS_TYPES = {
@@ -168,7 +169,7 @@ export function buildLocalAbilityMap({
   hasTmux = false,
 } = {}) {
   return {
-    version: '1.0.4',
+    version: '1.0.5',
     platform,
     runtime: isElectron ? 'electron' : 'web',
     channels: Object.values(DATA_CHANNELS),

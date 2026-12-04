@@ -420,6 +420,20 @@ async function testModularServerContracts(tempHome) {
       await sleep(150)
       assert.equal(alice.messages.find((m) => m.type === WS_TYPES.REGISTERED)?.peer?.accountId, '777000111')
 
+      // Self-connection guard: targeting own clientId/codeId must be rejected
+      alice.ws.send(
+        JSON.stringify({
+          type: WS_TYPES.SESSION_REQUEST,
+          sessionId: 'self_sess_auth',
+          targetClientId: 'alice-1',
+        })
+      )
+      await sleep(100)
+      const selfErrAuth = alice.messages.find(
+        (m) => m.type === WS_TYPES.SESSION_ERROR && m.sessionId === 'self_sess_auth'
+      )
+      assert.equal(selfErrAuth?.code, ERROR_CODES.SELF_CONNECTION_FORBIDDEN)
+
       // Kick & Device DELETE enforcement
       const kick401 = await fetch(`${base}${API_PATHS.ACCOUNT_KICK}`, {
         method: 'POST',
@@ -475,6 +489,20 @@ async function testModularServerContracts(tempHome) {
       assert.equal(regMsg?.peer?.codeId, '200300400')
       const devList = await (await fetch(`${base}${API_PATHS.DEVICE_LIST}`)).json()
       assert.equal(devList.devices?.some((d) => d.clientId === 'community-1'), true)
+
+      peer.ws.send(
+        JSON.stringify({
+          type: WS_TYPES.SESSION_REQUEST,
+          sessionId: 'self_sess_comm',
+          targetClientId: 'community-1',
+        })
+      )
+      await sleep(100)
+      const selfErrComm = peer.messages.find(
+        (m) => m.type === WS_TYPES.SESSION_ERROR && m.sessionId === 'self_sess_comm'
+      )
+      assert.equal(selfErrComm?.code, ERROR_CODES.SELF_CONNECTION_FORBIDDEN)
+
       peer.ws.close()
     }
 
@@ -1383,6 +1411,9 @@ async function testSprint25StabilityAndWeakNet() {
   assert.match(appCtxSrc, /SimpleAction\.setHostCursorCapture/)
   assert.match(appCtxSrc, /cursorPollTimerRef\.current = window\.setInterval[\s\S]*?\}, 60\)/)
   assert.match(rtcSrc, /cursor:\s*'never'/)
+  assert.match(rtcSrc, /loopbackSenderPc\?\.close|if\s*\(this\.loopbackSenderPc\)/)
+  assert.match(appCtxSrc, /const isSelfDeviceTarget = useCallback/)
+  assert.match(appCtxSrc, /if\s*\(activeSession\?\.isLoopback\)\s*\{\s*return\s*\}/)
   const ssCtrlSrc = fs.readFileSync(path.join(ROOT, 'src', 'context', 'useSecondScreenController.ts'), 'utf8')
   assert.match(ssCtrlSrc, /showsCursor:\s*true/)
 
