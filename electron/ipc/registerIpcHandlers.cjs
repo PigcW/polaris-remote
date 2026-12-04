@@ -1113,6 +1113,46 @@ function registerIpcHandlers(deps) {
     }
   })
 
+  // Zero-Server Ed25519 Peer Identity, Trusted Peers & Workspace Root CA
+  ipcMain.handle(IPC_CHANNELS.PEER_GET_IDENTITY, async () => getHostAgent().getPeerIdentity())
+  ipcMain.handle(IPC_CHANNELS.PEER_LIST_TRUSTED, async () => getHostAgent().listTrustedPeers())
+  ipcMain.handle(IPC_CHANNELS.PEER_TRUST, async (_ev, peer) => getHostAgent().trustPeer(peer || {}))
+  ipcMain.handle(IPC_CHANNELS.PEER_REVOKE, async (_ev, pk) => getHostAgent().revokeTrustedPeer(pk))
+  ipcMain.handle(IPC_CHANNELS.PEER_SIGN_CHALLENGE, async (_ev, payload) =>
+    getHostAgent().signPeerChallenge(payload || {})
+  )
+  ipcMain.handle(IPC_CHANNELS.PEER_VERIFY_CHALLENGE, async (_ev, payload) =>
+    getHostAgent().verifyPeerChallenge(payload || {})
+  )
+  ipcMain.handle(IPC_CHANNELS.PEER_CREATE_WORKSPACE, async (_ev, opts) => {
+    try {
+      return await getHostAgent().createWorkspaceCa(opts || {})
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) }
+    }
+  })
+  ipcMain.handle(IPC_CHANNELS.PEER_ISSUE_CERT, async (_ev, opts) => {
+    try {
+      return await getHostAgent().issueWorkspaceCert(opts || {})
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) }
+    }
+  })
+  ipcMain.handle(IPC_CHANNELS.PEER_IMPORT_CERT, async (_ev, bundle) => {
+    try {
+      return await getHostAgent().importWorkspaceCert(bundle)
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) }
+    }
+  })
+  ipcMain.handle(IPC_CHANNELS.PEER_REVOKE_WORKSPACE_DEVICE, async (_ev, pk) => {
+    try {
+      return await getHostAgent().revokeWorkspaceDevice(pk)
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) }
+    }
+  })
+
   // ---------------------------------------------------------------------------
   // 7. Signed DMG Auto-Updater (Ed25519 + Apple Developer ID Notarized)
   // ---------------------------------------------------------------------------

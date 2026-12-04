@@ -85,6 +85,9 @@ export interface Device {
   macAddress?: string
   runtime?: 'electron' | 'web'
   capabilities?: PeerCapabilities
+  publicKeyHex?: string
+  fingerprint?: string
+  workspaceId?: string
   status: DeviceStatus
   controlledBy?: string
   controlledByClientId?: string
@@ -218,6 +221,16 @@ export interface IncomingSessionRequest {
   fromClientId: string
   fromName: string
   fromOs: DeviceOS
+  fromPublicKeyHex?: string
+  fromFingerprint?: string
+  fromWorkspaceId?: string
+  peerAuth?: {
+    publicKeyHex: string
+    signatureHex: string
+    timestampMs: number
+    deviceCert?: Record<string, any> | null
+    crl?: Record<string, any> | null
+  } | null
   mode: 'control' | 'view'
   sameAccount?: boolean
   reason?: 'same_account' | 'assist_code' | 'confirmation' | 'web_gesture'

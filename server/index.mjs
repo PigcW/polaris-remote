@@ -16,6 +16,8 @@ import {
   getDefaultIceServers,
 } from '../shared/endpoints.mjs'
 import { API_PATHS, AUTH_HEADERS, ERROR_CODES, WS_TYPES } from '../shared/protocol.mjs'
+import { collectDirectConnectEndpoints } from '../shared/directConnect.mjs'
+import { normalizePublicKeyHex } from '../shared/peerTrust.mjs'
 import { evaluateStreamerPolicy } from '../shared/streamerPolicy.mjs'
 import { testProxy } from '../runtime/subsystems/proxyManager.mjs'
 import { sendWakeOnLan } from '../runtime/subsystems/wolSender.mjs'
@@ -113,6 +115,9 @@ function sanitizePeer(p) {
     allowAssist: p.allowAssist,
     capabilities: p.capabilities,
     abilityMap: p.abilityMap || null,
+    publicKeyHex: p.publicKeyHex || '',
+    fingerprint: p.fingerprint || '',
+    workspaceId: p.workspaceId || '',
     status: p.status,
     ip: p.ip,
     connectedAt: p.connectedAt,
@@ -327,6 +332,10 @@ function handleSessionRequest(ws, selfPeer, msg) {
     fromAccountId: selfPeer.accountId || '',
     fromName: selfPeer.name,
     fromOs: selfPeer.os,
+    fromPublicKeyHex: selfPeer.publicKeyHex || '',
+    fromFingerprint: selfPeer.fingerprint || '',
+    fromWorkspaceId: selfPeer.workspaceId || '',
+    peerAuth: msg.peerAuth || null,
     mode: room.mode,
     sameAccount,
     autoAccept,
@@ -376,6 +385,7 @@ const server = http.createServer(async (req, res) => {
         authEnabled: Boolean(commercialExt.authEnabled),
         version: APP_VERSION,
         turnEnabled: relayPool.hasAnyTurn(),
+        directEndpoints: collectDirectConnectEndpoints({ port: PORT }),
         authMode: commercialExt.authEnabled ? 'account' : AUTH_TOKEN ? 'token' : 'open',
         authenticated: false,
       })
@@ -390,6 +400,7 @@ const server = http.createServer(async (req, res) => {
       clients: peersByClientId.size,
       secondScreenSessions: secondScreenHub.secondScreenSessions.size,
       lanIps: getLanIps(),
+      directEndpoints: collectDirectConnectEndpoints({ port: PORT }),
       turnEnabled: relayPool.hasAnyTurn(),
       authMode: commercialExt.authEnabled ? 'account' : AUTH_TOKEN ? 'token' : 'open',
       authenticated: true,
@@ -640,6 +651,9 @@ wss.on('connection', (ws, req) => {
         assistCode: msg.assistCode || '',
         capabilities: msg.capabilities || {},
         abilityMap: msg.abilityMap || null,
+        publicKeyHex: normalizePublicKeyHex(msg.publicKeyHex),
+        fingerprint: String(msg.fingerprint || '').trim(),
+        workspaceId: String(msg.workspaceId || '').trim(),
         status: activeHostRoom ? 'controlled' : existing?.status || 'online',
         ip: remoteIp,
         connectedAt: existing?.connectedAt || Date.now(),
@@ -701,6 +715,16 @@ wss.on('connection', (ws, req) => {
       if (typeof msg.status === 'string') selfPeer.status = msg.status
       if (Array.isArray(msg.monitors)) selfPeer.monitors = msg.monitors
       if (msg.abilityMap) selfPeer.abilityMap = msg.abilityMap
+      if (typeof msg.publicKeyHex === 'string') {
+        const cleanPub = normalizePublicKeyHex(msg.publicKeyHex)
+        if (cleanPub) selfPeer.publicKeyHex = cleanPub
+      }
+      if (typeof msg.fingerprint === 'string' && msg.fingerprint.trim()) {
+        selfPeer.fingerprint = msg.fingerprint.trim()
+      }
+      if (typeof msg.workspaceId === 'string') {
+        selfPeer.workspaceId = msg.workspaceId.trim()
+      }
       authService.recordBoundDevice(selfPeer)
       broadcastPeers()
       return

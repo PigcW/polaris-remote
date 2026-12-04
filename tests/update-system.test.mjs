@@ -353,3 +353,132 @@ async function testServerManifestEndpointsAndClientRangeResume() {
 
 await testUpdateCryptoAndTamperRejection()
 await testServerManifestEndpointsAndClientRangeResume()
+
+async function testServerlessGithubReleaseAutoUpdate() {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'polaris-gh-update-'))
+  const { privatePem, publicHex } = generateTestKeypair()
+  const dmgData = crypto.randomBytes(32768)
+  const dmgSha256 = crypto.createHash('sha256').update(dmgData).digest('hex')
+  let mode = 'signed'
+
+  const ghServer = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url || '/', 'http://127.0.0.1')
+    const base = `http://127.0.0.1:${ghServer.address().port}`
+    if (reqUrl.pathname === '/repos/ehomekevin/polaris-remote/releases/latest') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      if (mode === 'signed') {
+        res.end(
+          JSON.stringify({
+            tag_name: 'v1.0.7',
+            html_url: 'https://github.com/ehomekevin/polaris-remote/releases/tag/v1.0.7',
+            body: 'Signed release via GitHub asset',
+            published_at: '2026-12-04T12:00:00Z',
+            assets: [
+              { name: 'manifest-1.0.7.json', browser_download_url: `${base}/assets/manifest-1.0.7.json` },
+              { name: 'Polaris-1.0.7.dmg', browser_download_url: `${base}/assets/Polaris-1.0.7.dmg` },
+            ],
+          })
+        )
+      } else {
+        res.end(
+          JSON.stringify({
+            tag_name: 'v1.0.8',
+            html_url: 'https://github.com/ehomekevin/polaris-remote/releases/tag/v1.0.8',
+            body: 'Unsigned community build',
+            published_at: '2026-12-04T13:00:00Z',
+            assets: [{ name: 'Polaris-1.0.8.dmg', browser_download_url: `${base}/assets/Polaris-1.0.8.dmg` }],
+          })
+        )
+      }
+      return
+    }
+    if (reqUrl.pathname === '/assets/manifest-1.0.7.json') {
+      const signed = signUpdateManifest(
+        {
+          purpose: 'update',
+          latestVersion: '1.0.7',
+          minSupportedVersion: '1.0.0',
+          releaseNotes: 'Signed GitHub release',
+          downloadUrl: `${base}/assets/Polaris-1.0.7.dmg`,
+          dmgSha256,
+          publishedAt: 1796400000000,
+        },
+        privatePem,
+        { allowHttpForTests: true }
+      )
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify(signed))
+      return
+    }
+    if (reqUrl.pathname === '/assets/Polaris-1.0.7.dmg') {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(dmgData.length) })
+      res.end(dmgData)
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+
+  await new Promise((resolve) => ghServer.listen(0, '127.0.0.1', resolve))
+  const ghBase = `http://127.0.0.1:${ghServer.address().port}`
+  const updatesDir = path.join(tmpHome, 'updates')
+  fs.mkdirSync(updatesDir, { recursive: true })
+  const makeUpdater = (dirTag, ver = '1.0.0') =>
+    createPolarisUpdater({
+      currentVersion: ver,
+      publicKeyHex: publicHex,
+      paths: {
+        baseDir: path.join(tmpHome, dirTag),
+        updatesDir: path.join(tmpHome, dirTag, 'updates'),
+        configPath: path.join(tmpHome, dirTag, 'config.json'),
+        statePath: path.join(tmpHome, dirTag, 'updates', 'state.json'),
+        progressPath: path.join(tmpHome, dirTag, 'updates', 'progress.json'),
+        lockPath: path.join(tmpHome, dirTag, 'updates', 'lock'),
+        auditPath: path.join(tmpHome, dirTag, 'updates', 'audit.log'),
+      },
+    })
+
+  try {
+    // Priority A: Signed manifest asset attached to GitHub Release -> verified & downloadable
+    mode = 'signed'
+    const upSigned = makeUpdater('signed')
+    const rA = await upSigned.checkForUpdates({
+      source: 'github',
+      githubApiBaseUrl: ghBase,
+      trigger: 'manual',
+      allowHttpForTests: true,
+    })
+    assert.equal(rA.ok, true)
+    assert.equal(rA.update.status, 'available')
+    assert.equal(rA.update.source, 'github-signed')
+    assert.equal(rA.update.verifiedSignature, true)
+    assert.equal(rA.update.latestVersion, '1.0.7')
+    const dlA = await upSigned.downloadUpdate({ allowHttpForTests: true, skipCodesignForTests: true })
+    assert.equal(dlA.ok, true)
+
+    // Priority B: Unsigned GitHub Release -> releaseUrl shown, in-app unsigned download blocked
+    mode = 'unsigned'
+    const upUnsigned = makeUpdater('unsigned')
+    const rB = await upUnsigned.checkForUpdates({
+      source: 'github',
+      githubApiBaseUrl: ghBase,
+      trigger: 'manual',
+      allowHttpForTests: true,
+    })
+    assert.equal(rB.ok, true)
+    assert.equal(rB.update.status, 'available')
+    assert.equal(rB.update.source, 'github-release')
+    assert.equal(rB.update.verifiedSignature, false)
+    assert.equal(rB.update.latestVersion, '1.0.8')
+    assert.equal(rB.update.releaseUrl, 'https://github.com/ehomekevin/polaris-remote/releases/tag/v1.0.8')
+    const dlB = await upUnsigned.downloadUpdate({ allowHttpForTests: true, skipCodesignForTests: true })
+    assert.equal(dlB.ok, false)
+
+    console.log('[PASS] Update 3. Serverless GitHub Releases auto-update (signed asset vs unsigned Release link guard)')
+  } finally {
+    ghServer.close()
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
+}
+
+await testServerlessGithubReleaseAutoUpdate()

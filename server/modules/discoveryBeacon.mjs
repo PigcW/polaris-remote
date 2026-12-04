@@ -1,5 +1,6 @@
 import dgram from 'node:dgram'
 import os from 'node:os'
+import { collectDirectConnectEndpoints } from '../../shared/directConnect.mjs'
 
 /**
  * Starts the UDP LAN discovery beacon responding to `easyremote:discover` probes with live peer account info.
@@ -46,6 +47,7 @@ export function startDiscoveryBeacon({
           hostname: os.hostname(),
           port,
           lanIps: getLanIps(),
+          directEndpoints: collectDirectConnectEndpoints({ port, interfaces: os.networkInterfaces() }),
           clients: peersByClientId.size,
           onlineAccounts,
           sameAccountMatch,

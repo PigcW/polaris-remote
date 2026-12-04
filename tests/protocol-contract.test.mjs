@@ -65,6 +65,26 @@ import {
 } from '../shared/mobileResolution.mjs'
 import { ControllerSessionPool } from '../shared/sessionPool.mjs'
 import {
+  buildDirectConnectUri,
+  collectDirectConnectEndpoints,
+  parseDirectConnectUri,
+} from '../shared/directConnect.mjs'
+import {
+  createWorkspaceCa,
+  importDeviceCertificate,
+  isPeerTrusted,
+  issueDeviceCertificate,
+  listTrustedPeers,
+  loadOrCreateDeviceIdentity,
+  mergeWorkspaceCrl,
+  revokeTrustedPeer,
+  revokeWorkspaceDevice,
+  signPeerChallenge,
+  trustPeer,
+  verifyIncomingPeerAuth,
+  verifyPeerChallenge,
+} from '../shared/peerTrust.mjs'
+import {
   advanceTransferCheckpoint,
   computeChunkRetryDelayMs,
   computeTransferChunkRange,
@@ -1800,6 +1820,274 @@ async function testPhase3DaemonWindowsFecAndRelayScheduler(tempHome) {
   console.log('[PASS] 11. Phase 3 macOS LaunchDaemon, Windows DXGI/SendInput, Striped FEC & Multi-Region Relay Scheduler')
 }
 
+async function testZeroServerFoundation(tempHome) {
+  const plainEncrypt = (s) => `plain:${Buffer.from(String(s), 'utf8').toString('base64')}`
+  const plainDecrypt = (s) =>
+    String(s || '').startsWith('plain:') ? Buffer.from(s.slice(6), 'base64').toString('utf8') : String(s || '')
+
+  // 1. Pairwise Ed25519 identity persistence, challenge sign/verify, tamper/expiry rejection & trust store
+  const dirA = path.join(tempHome, 'peer-a')
+  const dirB = path.join(tempHome, 'peer-b')
+  const dirC = path.join(tempHome, 'peer-c')
+
+  const idA1 = loadOrCreateDeviceIdentity({ baseDir: dirA, encryptSecret: plainEncrypt, decryptSecret: plainDecrypt })
+  const idA2 = loadOrCreateDeviceIdentity({ baseDir: dirA, encryptSecret: plainEncrypt, decryptSecret: plainDecrypt })
+  assert.equal(idA1.publicKeyHex, idA2.publicKeyHex)
+  assert.equal(idA1.fingerprint, idA2.fingerprint)
+  assert.match(idA1.fingerprint, /^POLARIS-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}$/)
+
+  const idB = loadOrCreateDeviceIdentity({ baseDir: dirB, encryptSecret: plainEncrypt, decryptSecret: plainDecrypt })
+  const idC = loadOrCreateDeviceIdentity({ baseDir: dirC, encryptSecret: plainEncrypt, decryptSecret: plainDecrypt })
+  assert.notEqual(idA1.publicKeyHex, idB.publicKeyHex)
+
+  const signed = signPeerChallenge({
+    privateKeyPem: idB.privateKeyPem,
+    sessionId: 'sess_pair_1',
+    fromClientId: 'cid_b',
+    targetClientId: 'cid_c',
+    timestampMs: 1_700_000_000_000,
+  })
+  assert.equal(
+    verifyPeerChallenge({
+      publicKeyHex: idB.publicKeyHex,
+      signatureHex: signed.signatureHex,
+      sessionId: 'sess_pair_1',
+      fromClientId: 'cid_b',
+      targetClientId: 'cid_c',
+      timestampMs: 1_700_000_000_000,
+      nowMs: 1_700_000_010_000,
+    }).ok,
+    true
+  )
+  // Tampered signature & expired skew rejected
+  const badSig = signed.signatureHex.replace(/^./, signed.signatureHex[0] === 'a' ? 'b' : 'a')
+  assert.equal(
+    verifyPeerChallenge({
+      publicKeyHex: idB.publicKeyHex,
+      signatureHex: badSig,
+      sessionId: 'sess_pair_1',
+      fromClientId: 'cid_b',
+      targetClientId: 'cid_c',
+      timestampMs: 1_700_000_000_000,
+      nowMs: 1_700_000_010_000,
+    }).ok,
+    false
+  )
+  assert.equal(
+    verifyPeerChallenge({
+      publicKeyHex: idB.publicKeyHex,
+      signatureHex: signed.signatureHex,
+      sessionId: 'sess_pair_1',
+      fromClientId: 'cid_b',
+      targetClientId: 'cid_c',
+      timestampMs: 1_700_000_000_000,
+      nowMs: 1_700_000_500_000,
+    }).reason,
+    'timestamp-expired'
+  )
+
+  trustPeer({ publicKeyHex: idB.publicKeyHex, name: 'MacBook B', os: 'macos' }, { baseDir: dirC })
+  assert.equal(isPeerTrusted(idB.publicKeyHex, { baseDir: dirC }), true)
+  assert.equal(listTrustedPeers({ baseDir: dirC }).length, 1)
+  revokeTrustedPeer(idB.publicKeyHex, { baseDir: dirC })
+  assert.equal(isPeerTrusted(idB.publicKeyHex, { baseDir: dirC }), false)
+
+  // 2. 3-Device Personal Root CA (Workspace CA) + Offline Certs + CRL Gossip
+  const wsA = createWorkspaceCa(
+    { workspaceName: 'Test Lab Mesh', deviceName: 'Root Host A', deviceOs: 'macos', baseDir: dirA, encryptSecret: plainEncrypt, decryptSecret: plainDecrypt }
+  )
+  assert.equal(wsA.configured, true)
+  assert.equal(wsA.isAdmin, true)
+
+  const bundleForB = issueDeviceCertificate(
+    { devicePublicKeyHex: idB.publicKeyHex, deviceName: 'Node B', deviceOs: 'macos' },
+    { baseDir: dirA, decryptSecret: plainDecrypt }
+  )
+  const bundleForC = issueDeviceCertificate(
+    { devicePublicKeyHex: idC.publicKeyHex, deviceName: 'Node C', deviceOs: 'linux' },
+    { baseDir: dirA, decryptSecret: plainDecrypt }
+  )
+  assert.ok(bundleForB.inviteBundle.startsWith('polaris-cert://'))
+
+  // C must reject importing B's certificate (bound to B's public key!)
+  assert.throws(() =>
+    importDeviceCertificate(bundleForB.inviteBundle, {
+      baseDir: dirC,
+      encryptSecret: plainEncrypt,
+      decryptSecret: plainDecrypt,
+    })
+  )
+
+  const wsB = importDeviceCertificate(bundleForB.inviteBundle, {
+    baseDir: dirB,
+    encryptSecret: plainEncrypt,
+    decryptSecret: plainDecrypt,
+  })
+  const wsC = importDeviceCertificate(bundleForC.inviteBundle, {
+    baseDir: dirC,
+    encryptSecret: plainEncrypt,
+    decryptSecret: plainDecrypt,
+  })
+  assert.equal(wsB.workspaceId, wsA.workspaceId)
+  assert.equal(wsC.workspaceId, wsA.workspaceId)
+  assert.equal(wsB.isAdmin, false)
+
+  // Node B connects to Node C (never paired pairwise!) -> auto-trusted via shared Root CA
+  const bChallenge = signPeerChallenge({
+    privateKeyPem: idB.privateKeyPem,
+    sessionId: 'sess_ws_1',
+    fromClientId: 'cid_b',
+    targetClientId: 'cid_c',
+    timestampMs: 1_700_000_000_000,
+  })
+  const verBtoC = verifyIncomingPeerAuth({
+    peerAuth: {
+      publicKeyHex: idB.publicKeyHex,
+      signatureHex: bChallenge.signatureHex,
+      timestampMs: bChallenge.timestampMs,
+      deviceCert: wsB.deviceCert,
+      crl: wsB.crl,
+    },
+    sessionId: 'sess_ws_1',
+    fromClientId: 'cid_b',
+    targetClientId: 'cid_c',
+    baseDir: dirC,
+    nowMs: 1_700_000_010_000,
+  })
+  assert.equal(verBtoC.ok, true)
+  assert.equal(verBtoC.trusted, true)
+  assert.equal(verBtoC.trustSource, 'workspace-ca')
+
+  // Admin A revokes Node B -> CRL v1 gossips to C -> B is immediately rejected
+  const revRes = revokeWorkspaceDevice(idB.publicKeyHex, { baseDir: dirA, decryptSecret: plainDecrypt })
+  assert.equal(revRes.crl.payload.rev, 1)
+  const verRevoked = verifyIncomingPeerAuth({
+    peerAuth: {
+      publicKeyHex: idB.publicKeyHex,
+      signatureHex: bChallenge.signatureHex,
+      timestampMs: bChallenge.timestampMs,
+      deviceCert: wsB.deviceCert,
+      crl: revRes.crl,
+    },
+    sessionId: 'sess_ws_1',
+    fromClientId: 'cid_b',
+    targetClientId: 'cid_c',
+    baseDir: dirC,
+    nowMs: 1_700_000_010_000,
+  })
+  assert.equal(verRevoked.trusted, false)
+  assert.equal(verRevoked.revoked, true)
+  assert.equal(mergeWorkspaceCrl(revRes.crl, { baseDir: dirC }).rev, 1)
+
+  // 3. Direct endpoint classification & polaris:// URI roundtrip
+  const endpoints = collectDirectConnectEndpoints({
+    port: 9446,
+    interfaces: {
+      lo0: [{ address: '127.0.0.1', family: 'IPv4', internal: true }],
+      utun9: [
+        { address: '198.18.0.1', family: 'IPv4', internal: false }, // Fake-IP excluded
+        { address: '100.64.12.34', family: 'IPv4', internal: false }, // Tailscale/EasyTier mesh
+      ],
+      en0: [
+        { address: '169.254.1.1', family: 'IPv4', internal: false }, // link-local excluded
+        { address: '192.168.10.55', family: 'IPv4', internal: false },
+        { address: 'fe80::1', family: 'IPv6', internal: false }, // IPv6 link-local excluded
+        { address: '240e:3b0::12', family: 'IPv6', internal: false },
+      ],
+    },
+  })
+  assert.equal(endpoints.length, 3)
+  assert.equal(endpoints[0].kind, 'mesh')
+  assert.equal(endpoints[0].wsUrl, 'ws://100.64.12.34:9446')
+  assert.equal(endpoints[1].kind, 'lan')
+  assert.equal(endpoints[2].kind, 'ipv6')
+  assert.equal(endpoints[2].wsUrl, 'ws://[240e:3b0::12]:9446')
+
+  const shareUri = buildDirectConnectUri({
+    wsUrl: 'ws://100.64.12.34:9446',
+    codeId: '628 419 032',
+    assistCode: 'AB12CD',
+    publicKeyHex: idA1.publicKeyHex,
+    fingerprint: idA1.fingerprint,
+    name: 'Host A',
+  })
+  const parsedShare = parseDirectConnectUri(shareUri)
+  assert.equal(parsedShare.ok, true)
+  assert.equal(parsedShare.wsUrl, 'ws://100.64.12.34:9446')
+  assert.equal(parsedShare.codeId, '628419032')
+  assert.equal(parsedShare.assistCode, 'AB12CD')
+  assert.equal(parsedShare.publicKeyHex, idA1.publicKeyHex)
+  assert.equal(parseDirectConnectUri('100.64.12.34:9446').wsUrl, 'ws://100.64.12.34:9446')
+  assert.equal(parseDirectConnectUri('[240e:3b0::12]:9446').wsUrl, 'ws://[240e:3b0::12]:9446')
+
+  // 4. Live WS server preserves publicKeyHex, fingerprint, workspaceId & forwards peerAuth
+  const srvPort = 22446 + Math.floor(Math.random() * 1000)
+  const srvProc = await startIsolatedServer(tempHome, srvPort)
+  const srvWsBase = `ws://127.0.0.1:${srvPort}`
+  try {
+    const health = await (await fetch(`http://127.0.0.1:${srvPort}${API_PATHS.HEALTH}`)).json()
+    assert.ok(Array.isArray(health.directEndpoints))
+
+    const cHost = await openWs(srvWsBase)
+    const cCtrl = await openWs(srvWsBase)
+    cHost.ws.send(
+      JSON.stringify({
+        type: WS_TYPES.REGISTER,
+        clientId: 'zs-host',
+        codeId: '711111111',
+        name: 'ZeroServer Host',
+        os: 'macos',
+        publicKeyHex: idC.publicKeyHex,
+        fingerprint: idC.fingerprint,
+        workspaceId: wsC.workspaceId,
+      })
+    )
+    cCtrl.ws.send(
+      JSON.stringify({
+        type: WS_TYPES.REGISTER,
+        clientId: 'zs-ctrl',
+        codeId: '722222222',
+        name: 'ZeroServer Ctrl',
+        os: 'macos',
+        publicKeyHex: idB.publicKeyHex,
+        fingerprint: idB.fingerprint,
+        workspaceId: wsB.workspaceId,
+      })
+    )
+    await sleep(150)
+
+    cCtrl.ws.send(
+      JSON.stringify({
+        type: WS_TYPES.SESSION_REQUEST,
+        sessionId: 'zs_sess_1',
+        targetClientId: 'zs-host',
+        mode: 'control',
+        requireCode: false,
+        peerAuth: {
+          publicKeyHex: idB.publicKeyHex,
+          fingerprint: idB.fingerprint,
+          signatureHex: bChallenge.signatureHex,
+          timestampMs: bChallenge.timestampMs,
+          deviceCert: wsB.deviceCert,
+        },
+      })
+    )
+    await sleep(150)
+    const incoming = cHost.messages.find((m) => m.type === WS_TYPES.SESSION_INCOMING)
+    assert.ok(incoming, 'Host must receive SESSION_INCOMING')
+    assert.equal(incoming.fromPublicKeyHex, idB.publicKeyHex)
+    assert.equal(incoming.fromWorkspaceId, wsB.workspaceId)
+    assert.equal(incoming.peerAuth?.publicKeyHex, idB.publicKeyHex)
+    assert.equal(incoming.peerAuth?.deviceCert?.payload?.workspaceId, wsB.workspaceId)
+    cHost.ws.close()
+    cCtrl.ws.close()
+  } finally {
+    srvProc.kill('SIGKILL')
+  }
+
+  console.log('[PASS] 12. Zero-server foundation (Ed25519 Workspace Root CA, CRL gossip, mesh endpoints & WS peerAuth)')
+}
+
 async function main() {
   const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'er-contract-test-'))
   try {
@@ -1814,6 +2102,7 @@ async function main() {
     await testSprint25StabilityAndWeakNet()
     await testPhase2MultiSessionPwaAndTransfer()
     await testPhase3DaemonWindowsFecAndRelayScheduler(tempHome)
+    await testZeroServerFoundation(tempHome)
     console.log('ALL CONTRACT & REGRESSION TESTS PASSED!')
   } finally {
     fs.rmSync(tempHome, { recursive: true, force: true })

@@ -22,7 +22,15 @@ import {
   TransferTask,
   VideoQuality,
 } from '../types/remote'
-import { ScannedPortService } from '../types/native'
+import {
+  DeviceIdentitySummary,
+  DirectConnectEndpoint,
+  NativeDisplayMode,
+  PrivacyPermissionsReport,
+  ScannedPortService,
+  TrustedPeerRecord,
+  WorkspaceCaSummary,
+} from '../types/native'
 import {
   DEFAULT_SETTINGS,
   INITIAL_DEVICES,
@@ -31,7 +39,6 @@ import {
   INITIAL_PORT_MAPPINGS,
   INITIAL_REMOTE_FILES,
 } from '../data/mockData'
-import { NativeDisplayMode, PrivacyPermissionsReport } from '../types/native'
 import {
   detectPreferredNativeCodec,
   MediaPacketPayload,
@@ -45,6 +52,7 @@ import {
   DEFAULT_LOCAL_SIGNALING_URL,
   LEGACY_NODE_URL_SETS,
 } from '../../shared/endpoints.mjs'
+import { parseDirectConnectUri } from '../../shared/directConnect.mjs'
 import { toRtcIceServers } from '../../shared/customRelayParser.mjs'
 import {
   computeMobileControllerDisplaySpec,
@@ -200,7 +208,22 @@ interface AppContextValue {
   requestRemoteOpenAccessibility: () => Promise<void>
   requestRemoteOpenScreenRecording: () => Promise<void>
   incomingRequest: IncomingSessionRequest | null
-  respondIncomingRequest: (accept: boolean) => Promise<void>
+  respondIncomingRequest: (accept: boolean, opts?: { trustPeer?: boolean }) => Promise<void>
+  deviceIdentity: DeviceIdentitySummary | null
+  directEndpoints: DirectConnectEndpoint[]
+  workspaceCa: WorkspaceCaSummary | null
+  trustedPeers: TrustedPeerRecord[]
+  refreshPeerTrustState: () => Promise<void>
+  createWorkspaceCa: (workspaceName?: string) => Promise<{ ok: boolean; error?: string }>
+  issueWorkspaceCert: (params: {
+    devicePublicKeyHex: string
+    deviceName?: string
+    deviceOs?: string
+  }) => Promise<{ ok: boolean; inviteBundle?: string; error?: string }>
+  importWorkspaceCert: (bundle: string) => Promise<{ ok: boolean; error?: string }>
+  revokeWorkspaceDevice: (publicKeyHex: string) => Promise<{ ok: boolean; error?: string }>
+  revokeTrustedPeer: (publicKeyHex: string) => Promise<void>
+  connectDirectUri: (raw: string) => Promise<boolean>
   activeControlledSession: ControlledSessionBannerState | null
   controlledSessions: ControlledSessionBannerState[]
   disconnectControlledSession: (sessionId?: string) => void
@@ -595,6 +618,10 @@ export const AppProvider: React.FC<{
   const [relayFrame, setRelayFrame] = useState<RelayFramePayload | null>(null)
   const [liveStats, setLiveStats] = useState<LiveStreamStats | null>(null)
   const [incomingRequest, setIncomingRequest] = useState<IncomingSessionRequest | null>(null)
+  const [deviceIdentity, setDeviceIdentity] = useState<DeviceIdentitySummary | null>(null)
+  const [directEndpoints, setDirectEndpoints] = useState<DirectConnectEndpoint[]>([])
+  const [workspaceCa, setWorkspaceCa] = useState<WorkspaceCaSummary | null>(null)
+  const [trustedPeers, setTrustedPeers] = useState<TrustedPeerRecord[]>([])
   const [accessibilityTrusted, setAccessibilityTrusted] = useState<boolean | null>(null)
   const [screenRecordingGranted, setScreenRecordingGranted] = useState<boolean | null>(null)
   const screenRecordingGrantedRef = useRef<boolean>(false)
@@ -754,6 +781,8 @@ export const AppProvider: React.FC<{
   const ruleBytesRef = useRef<Map<string, number>>(new Map())
   const ruleBytesFlushTimerRef = useRef<number | null>(null)
   const devicesRef = useRef<Device[]>([])
+  const livePeersRef = useRef<RemotePeerSummary[]>([])
+  livePeersRef.current = livePeers
   const appLowPowerRef = useRef(false)
   const signalingConnectedRef = useRef(false)
   const lastRttUiUpdateAtRef = useRef(0)
@@ -1547,12 +1576,36 @@ export const AppProvider: React.FC<{
       tryAutoSyncToken()
     })
 
+    if (bridge.peerGetIdentity) {
+      bridge
+        .peerGetIdentity()
+        .then((res) => {
+          if (!res?.ok) return
+          if (res.publicKeyHex) {
+            setDeviceIdentity({ publicKeyHex: res.publicKeyHex, fingerprint: res.fingerprint })
+          }
+          if (Array.isArray(res.directEndpoints)) setDirectEndpoints(res.directEndpoints)
+          if (res.workspace) setWorkspaceCa(res.workspace)
+        })
+        .catch(() => {})
+    }
+    if (bridge.peerListTrusted) {
+      bridge
+        .peerListTrusted()
+        .then((res) => {
+          if (res?.ok && Array.isArray(res.peers)) setTrustedPeers(res.peers)
+        })
+        .catch(() => {})
+    }
+
     bridge.getSystemInfo().then((info) => {
       setAccessibilityTrusted(info.accessibilityTrusted)
       const granted = info.screenRecordingStatus === 'granted'
       setScreenRecordingGranted(granted)
       screenRecordingGrantedRef.current = granted
       if (info.abilityMap) setLocalAbilityMap(info.abilityMap)
+      if (info.deviceIdentity?.publicKeyHex) setDeviceIdentity(info.deviceIdentity)
+      if (Array.isArray(info.directEndpoints)) setDirectEndpoints(info.directEndpoints)
       if (info.defaultSignalingUrl) {
         const hasBuildCloudDefault = Boolean(String((import.meta as any)?.env?.VITE_DEFAULT_SIGNALING_URL || '').trim())
         setSettings((prev) => {
@@ -2802,6 +2855,10 @@ export const AppProvider: React.FC<{
             fromClientId: msg.fromClientId,
             fromName: msg.fromName,
             fromOs: msg.fromOs,
+            fromPublicKeyHex: msg.fromPublicKeyHex || msg.peerAuth?.publicKeyHex,
+            fromFingerprint: msg.fromFingerprint || msg.peerAuth?.fingerprint,
+            fromWorkspaceId: msg.fromWorkspaceId,
+            peerAuth: msg.peerAuth || null,
             mode: msg.mode || 'control',
             sameAccount: isSameAccount,
             reason: 'web_gesture',
@@ -2809,11 +2866,81 @@ export const AppProvider: React.FC<{
           return
         }
 
+        // Zero-Server Ed25519 Workspace Root CA / Pairwise Trusted Peer Verification
+        if (!isSameAccount && msg.peerAuth?.publicKeyHex && window.easyRemoteNative?.peerVerifyChallenge) {
+          const ver = await window.easyRemoteNative
+            .peerVerifyChallenge({
+              peerAuth: msg.peerAuth,
+              sessionId: msg.sessionId,
+              fromClientId: msg.fromClientId,
+              targetClientId: clientId,
+            })
+            .catch(() => null)
+
+          if (ver?.revoked) {
+            client.send({
+              type: 'session:reject',
+              toClientId: msg.fromClientId,
+              sessionId: msg.sessionId,
+              message: '该设备工作区证书已被吊销',
+            })
+            pushToast('warning', `已拦截已吊销设备「${msg.fromName}」的连接请求`)
+            void window.easyRemoteNative?.peerGetIdentity?.().then((res) => {
+              if (res?.ok && res.workspace) setWorkspaceCa(res.workspace)
+            })
+            return
+          }
+
+          if (ver?.ok && ver.trusted) {
+            if (ver.trustSource === 'workspace-ca') {
+              void window.easyRemoteNative?.peerGetIdentity?.().then((res) => {
+                if (res?.ok && res.workspace) setWorkspaceCa(res.workspace)
+              })
+            }
+            if (isElectronRuntime) {
+              if (activeHostSessionIdRef.current && activeHostSessionIdRef.current !== msg.sessionId) {
+                teardownHostSession('takeover_handoff')
+              }
+              activeHostSessionIdRef.current = msg.sessionId
+              activeHostPeerIdRef.current = msg.fromClientId
+              const info = await window.easyRemoteNative?.getSystemInfo?.().catch(() => null)
+              if (info) {
+                const granted = info.screenRecordingStatus === 'granted'
+                screenRecordingGrantedRef.current = granted
+                setScreenRecordingGranted(granted)
+              }
+              upsertControlledSession({
+                sessionId: msg.sessionId,
+                fromClientId: msg.fromClientId,
+                fromName: msg.fromName,
+                mode: msg.mode || 'control',
+                sameAccount: false,
+                startedAt: Date.now(),
+              })
+              void hostRtc.preacquireDisplayStream().catch(() => {})
+              client.send({
+                type: 'session:accept',
+                toClientId: msg.fromClientId,
+                sessionId: msg.sessionId,
+              })
+              pushToast(
+                'info',
+                `已通过 Ed25519 ${ver.trustSource === 'workspace-ca' ? '设备组证书' : '信任密钥'}自动接受「${msg.fromName}」的连接`
+              )
+              return
+            }
+          }
+        }
+
         setIncomingRequest({
           sessionId: msg.sessionId,
           fromClientId: msg.fromClientId,
           fromName: msg.fromName,
           fromOs: msg.fromOs,
+          fromPublicKeyHex: msg.fromPublicKeyHex || msg.peerAuth?.publicKeyHex,
+          fromFingerprint: msg.fromFingerprint || msg.peerAuth?.fingerprint,
+          fromWorkspaceId: msg.fromWorkspaceId,
+          peerAuth: msg.peerAuth || null,
           mode: msg.mode || 'control',
           sameAccount: false,
           reason: msg.reason || 'confirmation',
@@ -3581,9 +3708,14 @@ export const AppProvider: React.FC<{
         realPortForward: isElectronRuntime,
       },
       abilityMap: localAbilityMap || undefined,
+      publicKeyHex: deviceIdentity?.publicKeyHex || undefined,
+      fingerprint: deviceIdentity?.fingerprint || undefined,
+      workspaceId: workspaceCa?.configured ? workspaceCa.workspaceId : undefined,
     })
   }, [
     clientId,
+    deviceIdentity?.fingerprint,
+    deviceIdentity?.publicKeyHex,
     isElectronRuntime,
     localAbilityMap,
     localAllowAssist,
@@ -3594,25 +3726,41 @@ export const AppProvider: React.FC<{
     settings.account?.loggedIn,
     settings.allowSameAccountControl,
     staticDevices,
+    workspaceCa?.configured,
+    workspaceCa?.workspaceId,
   ])
 
-  // Merge real same-account live peers with local/demo devices
+  // Merge same-account, same-Workspace-CA, and pairwise-trusted live peers into Device List
   const devices = useMemo<Device[]>(() => {
     const localAccountId = settings.account?.loggedIn ? settings.account.accountId : ''
+    const localWorkspaceId = workspaceCa?.configured ? workspaceCa.workspaceId : ''
+    const revokedSet = new Set<string>(
+      Array.isArray(workspaceCa?.crl?.payload?.revokedPublicKeys)
+        ? workspaceCa.crl.payload.revokedPublicKeys.map((k: string) => String(k || '').toLowerCase())
+        : []
+    )
+    const trustedPubSet = new Set<string>(trustedPeers.map((t) => t.publicKeyHex.toLowerCase()))
     const remoteLiveDevices: Device[] = livePeers
       .filter((p) => {
         if (p.clientId === clientId) return false
-        if (!localAccountId) return false
-        return p.accountId === localAccountId
+        const pk = String(p.publicKeyHex || '').toLowerCase()
+        if (pk && revokedSet.has(pk)) return false
+        const sameAcc = Boolean(localAccountId && p.accountId === localAccountId)
+        const sameWs = Boolean(localWorkspaceId && p.workspaceId === localWorkspaceId)
+        const trustedPair = Boolean(pk && trustedPubSet.has(pk))
+        return sameAcc || sameWs || trustedPair
       })
       .map((p) => ({
         id: `live-${p.clientId}`,
         clientId: p.clientId,
         isLivePeer: true,
         accountId: p.accountId,
-        isSameAccount: true,
+        isSameAccount: Boolean(localAccountId && p.accountId === localAccountId),
         allowSameAccountControl: p.allowSameAccountControl !== false,
         macAddress: p.macAddress || undefined,
+        publicKeyHex: p.publicKeyHex || undefined,
+        fingerprint: p.fingerprint || undefined,
+        workspaceId: p.workspaceId || undefined,
         runtime: p.runtime,
         capabilities: {
           screenCapture: Boolean(p.capabilities?.screenCapture ?? true),
@@ -3725,8 +3873,97 @@ export const AppProvider: React.FC<{
   }, [])
 
 
+  const refreshPeerTrustState = useCallback(async () => {
+    const bridge = window.easyRemoteNative
+    if (!bridge) return
+    if (bridge.peerGetIdentity) {
+      const idRes = await bridge.peerGetIdentity().catch(() => null)
+      if (idRes?.ok) {
+        if (idRes.publicKeyHex) {
+          setDeviceIdentity({ publicKeyHex: idRes.publicKeyHex, fingerprint: idRes.fingerprint })
+        }
+        if (Array.isArray(idRes.directEndpoints)) setDirectEndpoints(idRes.directEndpoints)
+        if (idRes.workspace) setWorkspaceCa(idRes.workspace)
+      }
+    }
+    if (bridge.peerListTrusted) {
+      const trRes = await bridge.peerListTrusted().catch(() => null)
+      if (trRes?.ok && Array.isArray(trRes.peers)) setTrustedPeers(trRes.peers)
+    }
+  }, [])
+
+  const createWorkspaceCa = useCallback(
+    async (workspaceName?: string) => {
+      if (!window.easyRemoteNative?.peerCreateWorkspace) {
+        return { ok: false, error: '当前环境不支持桌面端根 CA 创建' }
+      }
+      const res = await window.easyRemoteNative.peerCreateWorkspace({ workspaceName })
+      if (res?.ok && res.workspace) {
+        setWorkspaceCa(res.workspace)
+        pushToast('success', `已创建零服务器设备组「${res.workspace.workspaceName}」`)
+        return { ok: true }
+      }
+      return { ok: false, error: res?.error || '创建设备组失败' }
+    },
+    [pushToast]
+  )
+
+  const issueWorkspaceCert = useCallback(
+    async (params: { devicePublicKeyHex: string; deviceName?: string; deviceOs?: string }) => {
+      if (!window.easyRemoteNative?.peerIssueCert) {
+        return { ok: false, error: '当前环境不支持签发设备证书' }
+      }
+      return window.easyRemoteNative.peerIssueCert(params)
+    },
+    []
+  )
+
+  const importWorkspaceCert = useCallback(
+    async (bundle: string) => {
+      if (!window.easyRemoteNative?.peerImportCert) {
+        return { ok: false, error: '当前环境不支持导入设备证书' }
+      }
+      const res = await window.easyRemoteNative.peerImportCert(bundle)
+      if (res?.ok && res.workspace) {
+        setWorkspaceCa(res.workspace)
+        pushToast('success', `已加入设备组「${res.workspace.workspaceName}」`)
+        return { ok: true }
+      }
+      return { ok: false, error: res?.error || '证书校验或导入失败' }
+    },
+    [pushToast]
+  )
+
+  const revokeWorkspaceDevice = useCallback(
+    async (publicKeyHex: string) => {
+      if (!window.easyRemoteNative?.peerRevokeWorkspaceDevice) {
+        return { ok: false, error: '当前环境不支持吊销设备证书' }
+      }
+      const res = await window.easyRemoteNative.peerRevokeWorkspaceDevice(publicKeyHex)
+      if (res?.ok && res.workspace) {
+        setWorkspaceCa(res.workspace)
+        pushToast('info', '已吊销该设备证书并更新 CRL 吊销表')
+        return { ok: true }
+      }
+      return { ok: false, error: res?.error || '吊销设备失败' }
+    },
+    [pushToast]
+  )
+
+  const revokeTrustedPeer = useCallback(
+    async (publicKeyHex: string) => {
+      if (!window.easyRemoteNative?.peerRevoke) return
+      const res = await window.easyRemoteNative.peerRevoke(publicKeyHex).catch(() => null)
+      if (res?.ok && Array.isArray(res.peers)) {
+        setTrustedPeers(res.peers)
+        pushToast('info', '已取消对该设备的永久免密信任')
+      }
+    },
+    [pushToast]
+  )
+
   const respondIncomingRequest = useCallback(
-    async (accept: boolean) => {
+    async (accept: boolean, opts?: { trustPeer?: boolean }) => {
       if (!incomingRequest) return
       const req = incomingRequest
       const client = signalingRef.current
@@ -3734,6 +3971,22 @@ export const AppProvider: React.FC<{
         try {
           if (!isElectronRuntime || !screenRecordingGrantedRef.current) {
             await hostRtcRef.current?.preacquireDisplayStream()
+          }
+          if (opts?.trustPeer) {
+            const pk = req.fromPublicKeyHex || req.peerAuth?.publicKeyHex
+            if (pk && window.easyRemoteNative?.peerTrust) {
+              const trRes = await window.easyRemoteNative
+                .peerTrust({
+                  publicKeyHex: pk,
+                  name: req.fromName,
+                  os: req.fromOs,
+                })
+                .catch(() => null)
+              if (trRes?.ok && Array.isArray(trRes.peers)) {
+                setTrustedPeers(trRes.peers)
+                pushToast('success', `已将「${req.fromName}」加入本地 Ed25519 信任设备`)
+              }
+            }
           }
           if (activeHostSessionIdRef.current && activeHostSessionIdRef.current !== req.sessionId) {
             teardownHostSession('takeover_handoff')
@@ -4201,13 +4454,39 @@ export const AppProvider: React.FC<{
       transitionSessionFsm(REMOTE_SESSION_STATES.REQUESTING, { sessionId, clientId: device.clientId })
       syncActiveSlotToUi()
 
-      signalingRef.current.send({
-        type: 'session:request',
-        sessionId,
-        targetClientId: device.clientId,
-        mode,
-        requireCode: false,
-      })
+      const targetCid = device.clientId!
+      void (async () => {
+        let peerAuth: Record<string, any> | undefined
+        if (window.easyRemoteNative?.peerSignChallenge) {
+          try {
+            const signed = await window.easyRemoteNative.peerSignChallenge({
+              sessionId,
+              fromClientId: clientId,
+              targetClientId: targetCid,
+            })
+            if (signed?.ok && signed.signatureHex) {
+              peerAuth = {
+                publicKeyHex: signed.publicKeyHex,
+                fingerprint: signed.fingerprint,
+                signatureHex: signed.signatureHex,
+                timestampMs: signed.timestampMs,
+                deviceCert: signed.deviceCert || null,
+                crl: signed.crl || null,
+              }
+            }
+          } catch {
+            // proceed cleanly without peerAuth
+          }
+        }
+        signalingRef.current?.send({
+          type: 'session:request',
+          sessionId,
+          targetClientId: targetCid,
+          mode,
+          requireCode: false,
+          ...(peerAuth ? { peerAuth } : {}),
+        })
+      })()
       if (device.capabilities?.inputInjection) {
         signalingRef.current
           .requestRpc<{ ok?: boolean; modes?: NativeDisplayMode[] }>(
@@ -4280,11 +4559,19 @@ export const AppProvider: React.FC<{
         switchActiveSession(existingSlot.sessionId)
         return true
       }
+      const isTrustedOrWorkspace = Boolean(
+        (workspaceCa?.configured &&
+          peerMatch.workspaceId &&
+          peerMatch.workspaceId === workspaceCa.workspaceId) ||
+          (peerMatch.publicKeyHex &&
+            trustedPeers.some((t) => t.publicKeyHex.toLowerCase() === peerMatch.publicKeyHex?.toLowerCase()))
+      )
       const isSameAccount = Boolean(
         localAccountId && peerMatch.accountId && peerMatch.accountId === localAccountId
       )
-      if (!isSameAccount && !assistCode.trim()) {
-        pushToast('warning', '跨账号远程协助请输入对方显示的 6 位设备验证码')
+      const canBypassCode = isSameAccount || isTrustedOrWorkspace
+      if (!canBypassCode && !assistCode.trim()) {
+        pushToast('warning', '远程协助请输入对方显示的 6 位设备验证码')
         return false
       }
       const sessionId = `assist_${Date.now()}`
@@ -4355,15 +4642,41 @@ export const AppProvider: React.FC<{
       transitionSessionFsm(REMOTE_SESSION_STATES.REQUESTING, { sessionId, clientId: peerMatch.clientId })
       syncActiveSlotToUi()
 
-      signalingRef.current.send({
-        type: 'session:request',
-        sessionId,
-        targetClientId: peerMatch.clientId,
-        targetCodeId: cleanId,
-        assistCode: assistCode.trim(),
-        mode: 'control',
-        requireCode: !isSameAccount,
-      })
+      const targetCid = peerMatch.clientId
+      void (async () => {
+        let peerAuth: Record<string, any> | undefined
+        if (window.easyRemoteNative?.peerSignChallenge) {
+          try {
+            const signed = await window.easyRemoteNative.peerSignChallenge({
+              sessionId,
+              fromClientId: clientId,
+              targetClientId: targetCid,
+            })
+            if (signed?.ok && signed.signatureHex) {
+              peerAuth = {
+                publicKeyHex: signed.publicKeyHex,
+                fingerprint: signed.fingerprint,
+                signatureHex: signed.signatureHex,
+                timestampMs: signed.timestampMs,
+                deviceCert: signed.deviceCert || null,
+                crl: signed.crl || null,
+              }
+            }
+          } catch {
+            // proceed cleanly
+          }
+        }
+        signalingRef.current?.send({
+          type: 'session:request',
+          sessionId,
+          targetClientId: targetCid,
+          targetCodeId: cleanId,
+          assistCode: assistCode.trim(),
+          mode: 'control',
+          requireCode: !canBypassCode,
+          ...(peerAuth ? { peerAuth } : {}),
+        })
+      })()
       setFavorites((prev) =>
         prev.map((f) =>
           f.deviceId.replace(/\s+/g, '') === cleanId
@@ -4374,13 +4687,89 @@ export const AppProvider: React.FC<{
       return true
     },
     [
+      clientId,
       createControllerSlotRuntime,
       livePeers,
       pushToast,
       switchActiveSession,
       syncActiveSlotToUi,
       transitionSessionFsm,
+      trustedPeers,
+      workspaceCa?.configured,
+      workspaceCa?.workspaceId,
     ]
+  )
+
+  const connectDirectUri = useCallback(
+    async (raw: string): Promise<boolean> => {
+      const parsed = parseDirectConnectUri(raw)
+      if (!parsed.ok || !parsed.wsUrl) {
+        pushToast('error', '无法识别的直连地址，请输入 polaris://...、ws://... 或 IP:9446')
+        return false
+      }
+      const targetWs = parsed.wsUrl
+      const curSignal = String(settingsRef.current.signalingUrl || '').trim()
+      if (curSignal !== targetWs) {
+        updateSettings({ signalingUrl: targetWs })
+      }
+      pushToast('info', `正在直连 ${parsed.host}:${parsed.port || 9446}...`)
+
+      const deadline = Date.now() + 6500
+      let matchedPeer: RemotePeerSummary | undefined
+      while (Date.now() < deadline) {
+        if (signalingRef.current?.connected) {
+          const candidates = livePeersRef.current.filter((p) => !isSelfDeviceTarget(p))
+          matchedPeer =
+            (parsed.codeId &&
+              candidates.find((p) => p.codeId.replace(/\s+/g, '') === parsed.codeId?.replace(/\s+/g, ''))) ||
+            (parsed.publicKeyHex &&
+              candidates.find((p) => String(p.publicKeyHex || '').toLowerCase() === parsed.publicKeyHex)) ||
+            candidates.find((p) => p.runtime === 'electron') ||
+            candidates[0]
+          if (matchedPeer) break
+        }
+        await new Promise((r) => window.setTimeout(r, 150))
+      }
+
+      if (!signalingRef.current?.connected) {
+        pushToast('error', `无法连接直连节点 ${targetWs}，请确认对方 Polaris 正在运行且处于同一局域网 / Tailscale / IPv6 网络`)
+        return false
+      }
+      if (!matchedPeer) {
+        pushToast('warning', `已接入直连节点 ${targetWs}，但暂未发现可连接的在线主机`)
+        return false
+      }
+
+      if (parsed.assistCode) {
+        return connectByAssistCode(matchedPeer.codeId, parsed.assistCode, parsed.name)
+      }
+      const dev: Device = {
+        id: `live-${matchedPeer.clientId}`,
+        clientId: matchedPeer.clientId,
+        isLivePeer: true,
+        accountId: matchedPeer.accountId,
+        allowSameAccountControl: matchedPeer.allowSameAccountControl !== false,
+        publicKeyHex: matchedPeer.publicKeyHex,
+        fingerprint: matchedPeer.fingerprint,
+        workspaceId: matchedPeer.workspaceId,
+        codeId: matchedPeer.codeId,
+        name: parsed.name || matchedPeer.name,
+        os: matchedPeer.os || 'macos',
+        category: 'mine',
+        runtime: matchedPeer.runtime,
+        capabilities: matchedPeer.capabilities as any,
+        status: matchedPeer.status || 'online',
+        wallpaper: '',
+        specs: matchedPeer.specs as any,
+        monitors: matchedPeer.monitors || [],
+        quickApps: [],
+        latencyMs: signalingRttMsRef.current || 4,
+        ip: parsed.host || matchedPeer.ip || '127.0.0.1',
+      }
+      startSession(dev, { mode: 'control', isPartnerAssist: true })
+      return true
+    },
+    [connectByAssistCode, isSelfDeviceTarget, pushToast, startSession, updateSettings]
   )
 
   const updateSession = useCallback((patch: Partial<RemoteSessionConfig>) => {
@@ -5770,6 +6159,17 @@ export const AppProvider: React.FC<{
         requestRemoteOpenScreenRecording,
         incomingRequest,
         respondIncomingRequest,
+        deviceIdentity,
+        directEndpoints,
+        workspaceCa,
+        trustedPeers,
+        refreshPeerTrustState,
+        createWorkspaceCa,
+        issueWorkspaceCert,
+        importWorkspaceCert,
+        revokeWorkspaceDevice,
+        revokeTrustedPeer,
+        connectDirectUri,
         activeControlledSession,
         controlledSessions,
         disconnectControlledSession,

@@ -17,6 +17,9 @@ export interface RemotePeerSummary {
   monitors: MonitorInfo[]
   allowAssist: boolean
   capabilities: Partial<PeerCapabilities>
+  publicKeyHex?: string
+  fingerprint?: string
+  workspaceId?: string
   status: 'online' | 'controlled'
   ip: string
   connectedAt: number
@@ -39,6 +42,9 @@ export interface RegisterPayload {
   assistCode: string
   capabilities: PeerCapabilities
   abilityMap?: Record<string, any>
+  publicKeyHex?: string
+  fingerprint?: string
+  workspaceId?: string
 }
 
 type SignalMessage = Record<string, any>

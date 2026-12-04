@@ -24,6 +24,7 @@ import { DEFAULT_SETTINGS } from '../../data/mockData'
 import { apiRequest, fetchHealth } from '../../services/apiClient'
 import { API_PATHS } from '../../../shared/protocol.mjs'
 import { formatAccountDisplay } from '../../../shared/accountIdentity.mjs'
+import { buildDirectConnectUri } from '../../../shared/directConnect.mjs'
 import {
   normalizeCustomRelayItem,
   parseCustomRelayImportJson,
@@ -54,7 +55,25 @@ export const SettingsModal: React.FC = () => {
     probeAndSelectBestStun,
     getSignalingHttpUrl,
     lanIps,
+    deviceIdentity,
+    directEndpoints,
+    workspaceCa,
+    trustedPeers,
+    createWorkspaceCa,
+    issueWorkspaceCert,
+    importWorkspaceCert,
+    revokeWorkspaceDevice,
+    revokeTrustedPeer,
   } = useApp()
+  const [wsNameInput, setWsNameInput] = useState('我的 Polaris 设备组')
+  const [issuePubInput, setIssuePubInput] = useState('')
+  const [issueNameInput, setIssueNameInput] = useState('')
+  const [issuedBundle, setIssuedBundle] = useState('')
+  const [importBundleInput, setImportBundleInput] = useState('')
+  const [revokePubInput, setRevokePubInput] = useState('')
+  const [creatingWs, setCreatingWs] = useState(false)
+  const [issuingCert, setIssuingCert] = useState(false)
+  const [importingCert, setImportingCert] = useState(false)
   const [newShortcut, setNewShortcut] = useState('')
   const [lockPwdInput, setLockPwdInput] = useState('')
   const [unlockPwdInput, setUnlockPwdInput] = useState('')
@@ -683,6 +702,234 @@ export const SettingsModal: React.FC = () => {
                           执行 <code className="rounded bg-[var(--er-subtle)] px-1.5 py-0.5 font-mono text-[var(--er-accent)]">npm run install:launchd</code> 可安装开机/锁屏常驻服务，支持重启到登录窗后直接远程解锁。
                         </div>
                       </div>
+                    </div>
+
+                    <div className="space-y-3 rounded-2xl border border-[var(--er-border)] bg-[var(--er-surface)] p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="font-semibold text-[var(--er-text)]">
+                            零服务器设备组（个人根 CA 证书）与信任设备
+                          </div>
+                          <div className="text-[12px] text-[var(--er-text-3)]">
+                            无需中心账号服务器，通过本地 Ed25519 根密钥签发设备证书或点对点永久信任实现跨设备免确认直连
+                          </div>
+                        </div>
+                        {workspaceCa?.configured && (
+                          <span className="rounded-full border border-[var(--er-online)]/30 bg-[var(--er-online-tint)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--er-online)]">
+                            {workspaceCa.isAdmin ? '根 CA 主设备' : '已入网成员'} · CRL v{workspaceCa.crl?.payload?.rev ?? 0}
+                          </span>
+                        )}
+                      </div>
+
+                      {deviceIdentity && (
+                        <div className="space-y-1.5 rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] p-3 text-[11px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[var(--er-text-3)]">
+                              本机指纹：<strong className="font-metric text-[var(--er-accent)]">{deviceIdentity.fingerprint}</strong>
+                            </span>
+                            <div className="flex gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  navigator.clipboard?.writeText(deviceIdentity.publicKeyHex)
+                                  pushToast('success', '已复制本机 Ed25519 公钥')
+                                }}
+                                className="rounded-lg border border-[var(--er-border)] bg-[var(--er-surface)] px-2 py-1 text-[11px] font-medium text-[var(--er-text)] hover:bg-[var(--er-hover)]"
+                              >
+                                复制公钥
+                              </button>
+                              {directEndpoints[0] && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const ep = directEndpoints[0]
+                                    const uri = buildDirectConnectUri({
+                                      wsUrl: ep.wsUrl,
+                                      host: ep.host,
+                                      port: ep.port,
+                                      publicKeyHex: deviceIdentity.publicKeyHex,
+                                      fingerprint: deviceIdentity.fingerprint,
+                                    })
+                                    navigator.clipboard?.writeText(uri)
+                                    pushToast('success', `已复制直连地址（${ep.label}）`)
+                                  }}
+                                  className="rounded-lg border border-[var(--er-accent)]/35 bg-[var(--er-accent-tint)] px-2 py-1 text-[11px] font-medium text-[var(--er-accent)]"
+                                >
+                                  复制直连 URI
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          <div className="font-metric truncate text-[10px] text-[var(--er-text-3)]">
+                            公钥: {deviceIdentity.publicKeyHex}
+                          </div>
+                        </div>
+                      )}
+
+                      {!workspaceCa?.configured ? (
+                        <div className="space-y-3 rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] p-3">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              value={wsNameInput}
+                              onChange={(e) => setWsNameInput(e.target.value)}
+                              placeholder="设备组名称（例如：我的开发设备组）"
+                              className="min-w-0 flex-1 rounded-xl border border-[var(--er-border)] bg-[var(--er-surface)] px-3 py-1.5 text-[12px] text-[var(--er-text)]"
+                            />
+                            <button
+                              type="button"
+                              disabled={creatingWs || !isElectronRuntime}
+                              onClick={async () => {
+                                setCreatingWs(true)
+                                try {
+                                  const res = await createWorkspaceCa(wsNameInput)
+                                  if (!res.ok) pushToast('error', res.error || '创建失败')
+                                } finally {
+                                  setCreatingWs(false)
+                                }
+                              }}
+                              className="rounded-xl bg-[var(--er-cta-bg)] px-3 py-1.5 text-[12px] font-semibold text-[var(--er-cta-text)] disabled:opacity-60"
+                            >
+                              {creatingWs ? '生成中...' : '创建我的设备组 (根 CA)'}
+                            </button>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 border-t border-[var(--er-border)] pt-2.5">
+                            <input
+                              value={importBundleInput}
+                              onChange={(e) => setImportBundleInput(e.target.value)}
+                              placeholder="粘贴主设备签发的 polaris-cert://... 证书以加入已有设备组"
+                              className="font-metric min-w-0 flex-1 rounded-xl border border-[var(--er-border)] bg-[var(--er-surface)] px-3 py-1.5 text-[11.5px] text-[var(--er-text)]"
+                            />
+                            <button
+                              type="button"
+                              disabled={importingCert || !importBundleInput.trim()}
+                              onClick={async () => {
+                                setImportingCert(true)
+                                try {
+                                  const res = await importWorkspaceCert(importBundleInput.trim())
+                                  if (res.ok) setImportBundleInput('')
+                                  else pushToast('error', res.error || '导入证书失败')
+                                } finally {
+                                  setImportingCert(false)
+                                }
+                              }}
+                              className="rounded-xl border border-[var(--er-border-strong)] bg-[var(--er-subtle)] px-3 py-1.5 text-[12px] font-medium text-[var(--er-text)] disabled:opacity-50"
+                            >
+                              {importingCert ? '导入中...' : '导入设备证书'}
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="space-y-2.5 rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] p-3 text-[11.5px]">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-[var(--er-text)]">
+                              {workspaceCa.workspaceName} ({workspaceCa.workspaceId})
+                            </span>
+                            <span className="font-metric text-[10.5px] text-[var(--er-text-3)]">
+                              根指纹: {workspaceCa.rootFingerprint}
+                            </span>
+                          </div>
+                          {workspaceCa.isAdmin && (
+                            <div className="space-y-2 border-t border-[var(--er-border)] pt-2">
+                              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                                <input
+                                  value={issuePubInput}
+                                  onChange={(e) => setIssuePubInput(e.target.value)}
+                                  placeholder="新设备 64 位 Ed25519 公钥"
+                                  className="font-metric sm:col-span-2 rounded-xl border border-[var(--er-border)] bg-[var(--er-surface)] px-2.5 py-1.5 text-[11px] text-[var(--er-text)]"
+                                />
+                                <input
+                                  value={issueNameInput}
+                                  onChange={(e) => setIssueNameInput(e.target.value)}
+                                  placeholder="设备备注名（可选）"
+                                  className="rounded-xl border border-[var(--er-border)] bg-[var(--er-surface)] px-2.5 py-1.5 text-[11px] text-[var(--er-text)]"
+                                />
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={issuingCert || !issuePubInput.trim()}
+                                  onClick={async () => {
+                                    setIssuingCert(true)
+                                    try {
+                                      const res = await issueWorkspaceCert({
+                                        devicePublicKeyHex: issuePubInput.trim(),
+                                        deviceName: issueNameInput.trim() || 'Polaris Member',
+                                      })
+                                      if (res.ok && res.inviteBundle) {
+                                        setIssuedBundle(res.inviteBundle)
+                                        navigator.clipboard?.writeText(res.inviteBundle)
+                                        setIssuePubInput('')
+                                        setIssueNameInput('')
+                                        pushToast('success', '已签发离线设备证书并复制到剪贴板')
+                                      } else {
+                                        pushToast('error', res.error || '签发失败')
+                                      }
+                                    } finally {
+                                      setIssuingCert(false)
+                                    }
+                                  }}
+                                  className="rounded-lg bg-[var(--er-cta-bg)] px-3 py-1 text-[11px] font-semibold text-[var(--er-cta-text)] disabled:opacity-50"
+                                >
+                                  {issuingCert ? '签发中...' : '签发离线设备证书'}
+                                </button>
+                                <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                                  <input
+                                    value={revokePubInput}
+                                    onChange={(e) => setRevokePubInput(e.target.value)}
+                                    placeholder="吊销设备公钥（可选）"
+                                    className="font-metric min-w-0 flex-1 rounded-lg border border-[var(--er-border)] bg-[var(--er-surface)] px-2 py-1 text-[11px] text-[var(--er-text)]"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={!revokePubInput.trim()}
+                                    onClick={async () => {
+                                      const res = await revokeWorkspaceDevice(revokePubInput.trim())
+                                      if (res.ok) setRevokePubInput('')
+                                      else pushToast('error', res.error || '吊销失败')
+                                    }}
+                                    className="rounded-lg border border-[var(--er-danger)]/40 px-2.5 py-1 text-[11px] font-medium text-[var(--er-danger)] disabled:opacity-45"
+                                  >
+                                    吊销
+                                  </button>
+                                </div>
+                              </div>
+                              {issuedBundle && (
+                                <div className="font-metric truncate rounded-lg border border-[var(--er-accent)]/30 bg-[var(--er-accent-tint)] px-2.5 py-1.5 text-[10.5px] text-[var(--er-accent)]">
+                                  {issuedBundle}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {trustedPeers.length > 0 && (
+                        <div className="space-y-1.5 border-t border-[var(--er-border)] pt-2.5">
+                          <div className="text-[11.5px] font-medium text-[var(--er-text-2)]">
+                            点对点永久信任设备（{trustedPeers.length}）
+                          </div>
+                          {trustedPeers.map((peer) => (
+                            <div
+                              key={peer.publicKeyHex}
+                              className="flex items-center justify-between gap-2 rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] px-3 py-2 text-[11.5px]"
+                            >
+                              <div className="min-w-0">
+                                <div className="truncate font-medium text-[var(--er-text)]">{peer.name}</div>
+                                <div className="font-metric truncate text-[10.5px] text-[var(--er-text-3)]">
+                                  {peer.fingerprint}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => void revokeTrustedPeer(peer.publicKeyHex)}
+                                className="shrink-0 rounded-lg border border-[var(--er-danger)]/35 px-2.5 py-1 text-[11px] font-medium text-[var(--er-danger)] hover:bg-[var(--er-danger-tint)]"
+                              >
+                                撤销信任
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
 
                     <div className="rounded-2xl border border-[var(--er-border)] bg-[var(--er-surface)] p-4">
@@ -1424,7 +1671,22 @@ export const SettingsModal: React.FC = () => {
                       <div className="mt-4 w-full max-w-md rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-4 text-left shadow-[var(--er-card-shadow)]">
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-2">
-                            {updateState.download?.phase === 'ready' ? (
+                            {updateState.verifiedSignature === false && updateState.releaseUrl ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (window.easyRemoteNative?.openPath) {
+                                    void window.easyRemoteNative.openPath(updateState.releaseUrl!)
+                                  } else {
+                                    window.open(updateState.releaseUrl!, '_blank', 'noopener,noreferrer')
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--er-cta-bg)] px-3.5 py-1.5 text-[12px] font-semibold text-[var(--er-cta-text)] transition hover:opacity-90"
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                                <span>前往 GitHub Release 下载 v{updateState.latestVersion}</span>
+                              </button>
+                            ) : updateState.download?.phase === 'ready' ? (
                               <CheckCircle2 className="h-4 w-4 text-[var(--er-online)]" />
                             ) : (
                               <ArrowUpCircle className="h-4 w-4 text-[var(--er-accent)]" />
@@ -1481,7 +1743,22 @@ export const SettingsModal: React.FC = () => {
 
                         {(updateState.status === 'available' || updateState.status === 'required') && (
                           <div className="mt-3 flex flex-wrap gap-2">
-                            {updateState.download?.phase === 'ready' ? (
+                            {updateState.verifiedSignature === false && updateState.releaseUrl ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (window.easyRemoteNative?.openPath) {
+                                    void window.easyRemoteNative.openPath(updateState.releaseUrl!)
+                                  } else {
+                                    window.open(updateState.releaseUrl!, '_blank', 'noopener,noreferrer')
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--er-cta-bg)] px-3.5 py-1.5 text-[12px] font-semibold text-[var(--er-cta-text)] transition hover:opacity-90"
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                                <span>前往 GitHub Release 下载 v{updateState.latestVersion}</span>
+                              </button>
+                            ) : updateState.download?.phase === 'ready' ? (
                               <>
                                 <button
                                   type="button"

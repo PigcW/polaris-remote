@@ -81,6 +81,8 @@ class HostAgent {
           proberMod,
           lanDiscMod,
           portScannerMod,
+          peerTrustMod,
+          directConnectMod,
         ] = await Promise.all([
           this.ensureCoreSubsystems(),
           import('../runtime/subsystems/fileTransferEngine.mjs'),
@@ -92,6 +94,8 @@ class HostAgent {
           import('../runtime/subsystems/nodeProber.mjs'),
           import('../runtime/subsystems/lanDiscovery.mjs'),
           import('../runtime/subsystems/portScanner.mjs'),
+          import('../shared/peerTrust.mjs'),
+          import('../shared/directConnect.mjs'),
         ])
         return {
           ...core,
@@ -111,6 +115,8 @@ class HostAgent {
           nodeProber: proberMod,
           lanDiscovery: lanDiscMod,
           portScanner: portScannerMod,
+          peerTrust: peerTrustMod,
+          directConnect: directConnectMod,
         }
       })()
     }
@@ -290,7 +296,117 @@ class HostAgent {
         hasVirtualDisplay: process.platform === 'darwin',
         hasTmux: tmuxEnv.hasTmux,
       }),
+      deviceIdentity: (() => {
+        const id = subs.peerTrust.loadOrCreateDeviceIdentity({
+          encryptSecret: subs.configStore.encryptSecret,
+          decryptSecret: subs.configStore.decryptSecret,
+        })
+        return { publicKeyHex: id.publicKeyHex, fingerprint: id.fingerprint }
+      })(),
+      directEndpoints: subs.directConnect.collectDirectConnectEndpoints({ port: 9446, interfaces: os.networkInterfaces() }),
     }
+  }
+
+  async getPeerIdentity() {
+    const subs = await this.ensureSubsystems()
+    const id = subs.peerTrust.loadOrCreateDeviceIdentity({
+      encryptSecret: subs.configStore.encryptSecret,
+      decryptSecret: subs.configStore.decryptSecret,
+    })
+    return {
+      ok: true,
+      publicKeyHex: id.publicKeyHex,
+      fingerprint: id.fingerprint,
+      directEndpoints: subs.directConnect.collectDirectConnectEndpoints({ port: 9446, interfaces: os.networkInterfaces() }),
+      workspace: subs.peerTrust.getWorkspaceState(),
+    }
+  }
+
+  async listTrustedPeers() {
+    const subs = await this.ensureSubsystems()
+    return { ok: true, peers: subs.peerTrust.listTrustedPeers() }
+  }
+
+  async trustPeer(peer = {}) {
+    const subs = await this.ensureSubsystems()
+    const record = subs.peerTrust.trustPeer(peer || {})
+    return { ok: true, peer: record, peers: subs.peerTrust.listTrustedPeers() }
+  }
+
+  async revokeTrustedPeer(publicKeyHex) {
+    const subs = await this.ensureSubsystems()
+    const res = subs.peerTrust.revokeTrustedPeer(publicKeyHex)
+    return { ...res, peers: subs.peerTrust.listTrustedPeers() }
+  }
+
+  async signPeerChallenge({ sessionId, fromClientId, targetClientId, timestampMs } = {}) {
+    const subs = await this.ensureSubsystems()
+    const id = subs.peerTrust.loadOrCreateDeviceIdentity({
+      encryptSecret: subs.configStore.encryptSecret,
+      decryptSecret: subs.configStore.decryptSecret,
+    })
+    const sig = subs.peerTrust.signPeerChallenge({
+      privateKeyPem: id.privateKeyPem,
+      sessionId,
+      fromClientId,
+      targetClientId,
+      timestampMs: timestampMs || Date.now(),
+    })
+    const ws = subs.peerTrust.getWorkspaceState()
+    return {
+      ok: true,
+      publicKeyHex: id.publicKeyHex,
+      fingerprint: id.fingerprint,
+      signatureHex: sig.signatureHex,
+      timestampMs: sig.timestampMs,
+      deviceCert: ws.configured ? ws.deviceCert : null,
+      crl: ws.configured ? ws.crl : null,
+    }
+  }
+
+  async verifyPeerChallenge(payload = {}) {
+    const subs = await this.ensureSubsystems()
+    return subs.peerTrust.verifyIncomingPeerAuth({
+      peerAuth: payload.peerAuth || payload,
+      sessionId: payload.sessionId || '',
+      fromClientId: payload.fromClientId || '',
+      targetClientId: payload.targetClientId || '',
+    })
+  }
+
+  async createWorkspaceCa(opts = {}) {
+    const subs = await this.ensureSubsystems()
+    const workspace = subs.peerTrust.createWorkspaceCa({
+      workspaceName: opts?.workspaceName || '我的 Polaris 设备组',
+      deviceName: opts?.deviceName || os.hostname(),
+      deviceOs: opts?.deviceOs || process.platform,
+      encryptSecret: subs.configStore.encryptSecret,
+      decryptSecret: subs.configStore.decryptSecret,
+    })
+    return { ok: true, workspace }
+  }
+
+  async issueWorkspaceCert(opts = {}) {
+    const subs = await this.ensureSubsystems()
+    return subs.peerTrust.issueDeviceCertificate(opts || {}, {
+      decryptSecret: subs.configStore.decryptSecret,
+    })
+  }
+
+  async importWorkspaceCert(bundle) {
+    const subs = await this.ensureSubsystems()
+    const workspace = subs.peerTrust.importDeviceCertificate(bundle, {
+      encryptSecret: subs.configStore.encryptSecret,
+      decryptSecret: subs.configStore.decryptSecret,
+    })
+    return { ok: true, workspace }
+  }
+
+  async revokeWorkspaceDevice(publicKeyHex) {
+    const subs = await this.ensureSubsystems()
+    return subs.peerTrust.revokeWorkspaceDevice(publicKeyHex, {
+      decryptSecret: subs.configStore.decryptSecret,
+    })
   }
 
   async collectMetrics() {

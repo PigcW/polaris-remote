@@ -169,13 +169,29 @@ const IncomingAssistModal: React.FC = () => {
             </>
           )}
         </p>
-        <div className="mt-5 flex justify-end gap-2.5">
+        {incomingRequest.fromFingerprint && (
+          <div className="mt-2.5 flex items-center justify-between rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] px-3 py-1.5 text-[11px]">
+            <span className="text-[var(--er-text-3)]">设备 Ed25519 指纹</span>
+            <span className="font-metric font-semibold text-[var(--er-accent)]">
+              {incomingRequest.fromFingerprint}
+            </span>
+          </div>
+        )}
+        <div className="mt-5 flex flex-wrap justify-end gap-2">
           <button
             onClick={() => respondIncomingRequest(false)}
-            className="rounded-xl border border-[var(--er-border)] bg-[var(--er-subtle)] px-4 py-2 text-[13px] font-medium text-[var(--er-text-2)] transition hover:bg-[var(--er-hover)] hover:text-[var(--er-text)]"
+            className="rounded-xl border border-[var(--er-border)] bg-[var(--er-subtle)] px-3.5 py-2 text-[13px] font-medium text-[var(--er-text-2)] transition hover:bg-[var(--er-hover)] hover:text-[var(--er-text)]"
           >
             拒绝
           </button>
+          {!isWebGesture && incomingRequest.fromPublicKeyHex && (
+            <button
+              onClick={() => respondIncomingRequest(true, { trustPeer: true })}
+              className="rounded-xl border border-[var(--er-accent)]/40 bg-[var(--er-accent-tint)] px-3.5 py-2 text-[13px] font-semibold text-[var(--er-accent)] transition hover:opacity-90"
+            >
+              同意并永久信任
+            </button>
+          )}
           <button
             onClick={() => respondIncomingRequest(true)}
             className="rounded-xl bg-[var(--er-cta-bg)] px-4 py-2 text-[13px] font-semibold text-[var(--er-cta-text)] transition hover:opacity-90"

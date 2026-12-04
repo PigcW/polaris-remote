@@ -22,20 +22,34 @@ const {
   verifyUpdateManifest,
 } = require('../shared/updateManifest.cjs')
 
-function readBuildUpdateEndpoint() {
+function readBuildReleaseJson() {
   try {
     const cfgPath = path.join(__dirname, '..', 'config', 'release-build.json')
-    if (!fs.existsSync(cfgPath)) return ''
+    if (!fs.existsSync(cfgPath)) return {}
     const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'))
-    return typeof parsed?.updateEndpoint === 'string' ? parsed.updateEndpoint.trim() : ''
+    return parsed && typeof parsed === 'object' ? parsed : {}
   } catch {
-    return ''
+    return {}
   }
+}
+
+function readBuildUpdateEndpoint() {
+  const parsed = readBuildReleaseJson()
+  return typeof parsed?.updateEndpoint === 'string' ? parsed.updateEndpoint.trim() : ''
+}
+
+function readBuildGithubRepo() {
+  const parsed = readBuildReleaseJson()
+  return typeof parsed?.githubRepo === 'string' ? parsed.githubRepo.trim() : ''
 }
 
 const DEFAULT_UPDATE_ENDPOINT = String(
   process.env.POLARIS_UPDATE_ENDPOINT || readBuildUpdateEndpoint() || ''
 ).trim()
+const DEFAULT_GITHUB_REPO = String(
+  process.env.POLARIS_UPDATE_GITHUB_REPO || readBuildGithubRepo() || 'ehomekevin/polaris-remote'
+).trim()
+const DEFAULT_GITHUB_API_BASE = 'https://api.github.com'
 const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000
 const UPDATE_RETRY_AFTER_FAILURE_MS = 60 * 60 * 1000
 const MAX_DMG_BYTES = 500 * 1024 * 1024
@@ -148,10 +162,28 @@ function sha256File(filePath) {
   })
 }
 
-function httpGetJson(urlStr, options = {}) {
+function isLocalOrEmptyEndpoint(endpoint) {
+  const raw = String(endpoint || '').trim()
+  if (!raw) return true
+  try {
+    const u = new URL(raw)
+    const h = u.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+    if (!h || h === 'localhost' || h === '127.0.0.1' || h === '::1') return true
+    if (h.startsWith('192.168.') || h.startsWith('10.')) return true
+    const m172 = h.match(/^172\.(\d{1,3})\./)
+    if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true
+    const m100 = h.match(/^100\.(\d{1,3})\./)
+    if (m100 && Number(m100[1]) >= 64 && Number(m100[1]) <= 127) return true
+    return false
+  } catch {
+    return true
+  }
+}
+
+function httpGetJson(urlStr, options = {}, depth = 0) {
   const target = new URL(urlStr)
   const lib = target.protocol === 'https:' ? https : http
-  const maxBytes = Number(options.maxBytes || 65536)
+  const maxBytes = Number(options.maxBytes || 262144)
   return new Promise((resolve, reject) => {
     const req = lib.request(
       {
@@ -168,6 +200,18 @@ function httpGetJson(urlStr, options = {}) {
         timeout: Number(options.timeoutMs || 8000),
       },
       (res) => {
+        const code = res.statusCode || 0
+        if ([301, 302, 303, 307, 308].includes(code) && res.headers.location) {
+          res.resume()
+          if (depth >= 5) return reject(new Error('too-many-redirects'))
+          let next
+          try {
+            next = new URL(res.headers.location, target).toString()
+          } catch {
+            return reject(new Error('bad-redirect'))
+          }
+          return resolve(httpGetJson(next, options, depth + 1))
+        }
         let raw = ''
         let size = 0
         let aborted = false
@@ -442,6 +486,10 @@ function buildUpdateViewModel(state = {}, currentVersion = APP_VERSION, progress
       compareVersions(currentVersion, m.minSupportedVersion) === -1
   )
 
+  const source = state.source || 'server'
+  const verifiedSignature = state.verifiedSignature !== false
+  const releaseUrl = state.releaseUrl || null
+
   let status = 'idle'
   let statusText = '尚未检查更新'
   if (state.lastResult === 'rejected') {
@@ -455,7 +503,9 @@ function buildUpdateViewModel(state = {}, currentVersion = APP_VERSION, progress
     statusText = `需要升级至 v${m.latestVersion}（低于最低支持版本 v${m.minSupportedVersion}）`
   } else if (hasUpdate) {
     status = 'available'
-    statusText = `发现新版本 v${m.latestVersion}`
+    statusText = verifiedSignature
+      ? `发现新版本 v${m.latestVersion}`
+      : `发现 GitHub 开源新版本 v${m.latestVersion}（无签名清单，请前往 Release 页面下载）`
   } else if (state.lastResult === 'ok' || state.lastResult === 'no-manifest') {
     status = 'latest'
     statusText = `当前已是最新版本 v${currentVersion}`
@@ -508,6 +558,9 @@ function buildUpdateViewModel(state = {}, currentVersion = APP_VERSION, progress
     currentVersion,
     status,
     statusText,
+    source,
+    verifiedSignature,
+    releaseUrl,
     latestVersion: hasUpdate ? m.latestVersion : m?.latestVersion || null,
     minSupportedVersion: m?.minSupportedVersion || null,
     releaseNotes: hasUpdate ? m.releaseNotes : m?.releaseNotes || '',
@@ -627,6 +680,98 @@ function createPolarisUpdater({
     }
 
     const endpoint = resolveUpdateEndpoint(paths, options.endpoint)
+    const useGithub =
+      options.source === 'github' || (!options.allowHttpForTests && isLocalOrEmptyEndpoint(endpoint))
+
+    if (useGithub) {
+      const githubRepo = String(options.githubRepo || DEFAULT_GITHUB_REPO || '').trim()
+      if (!githubRepo || !githubRepo.includes('/')) {
+        return finish('no-manifest')
+      }
+      const apiBase = String(options.githubApiBaseUrl || DEFAULT_GITHUB_API_BASE).replace(/\/+$/, '')
+      const releaseApiUrl = `${apiBase}/repos/${githubRepo}/releases/latest`
+      let ghResp
+      try {
+        ghResp = await httpGetJson(releaseApiUrl, {
+          timeoutMs: options.timeoutMs || 8000,
+          maxBytes: 512 * 1024,
+        })
+      } catch {
+        return finish('unreachable')
+      }
+      if (!ghResp || ghResp.statusCode === 404) {
+        return finish('no-manifest')
+      }
+      if (ghResp.statusCode !== 200 || !ghResp.data || typeof ghResp.data !== 'object') {
+        return finish('unreachable')
+      }
+      const release = ghResp.data
+      const assets = Array.isArray(release.assets) ? release.assets : []
+      const manifestAsset = assets.find((a) =>
+        /^manifest(?:-[0-9]+\.[0-9]+\.[0-9]+)?\.json$/i.test(String(a?.name || ''))
+      )
+      if (manifestAsset?.browser_download_url) {
+        let assetResp
+        try {
+          assetResp = await httpGetJson(manifestAsset.browser_download_url, {
+            timeoutMs: options.timeoutMs || 8000,
+            maxBytes: 128 * 1024,
+          })
+        } catch {
+          return finish('unreachable')
+        }
+        const rawEnvelope = assetResp?.data?.manifest || assetResp?.data
+        const ver = verifyUpdateManifest(rawEnvelope, {
+          publicKeyHex: options.publicKeyHex ?? publicKeyHex,
+          allowHttpForTests: Boolean(options.allowHttpForTests),
+        })
+        if (!ver.ok) {
+          recordUpdateAudit(paths, 'github-manifest-rejected', ver.reason)
+          return finish('rejected')
+        }
+        const seenPublishedAt = Number(state.highestSeenPublishedAt) || 0
+        if (ver.payload.publishedAt < seenPublishedAt) {
+          recordUpdateAudit(paths, 'github-manifest-rejected', 'stale-published-at')
+          return finish('rejected')
+        }
+        state.highestSeenPublishedAt = Math.max(seenPublishedAt, ver.payload.publishedAt)
+        state.manifest = ver.payload
+        state.signedManifest = { schema: 1, payload: ver.payload, signature: ver.signature }
+        state.source = 'github-signed'
+        state.verifiedSignature = true
+        state.releaseUrl = String(release.html_url || '') || null
+        if (state.download && state.download.version !== ver.payload.latestVersion) {
+          safeUnlink(state.download.dmgPath)
+          state.download = null
+        }
+        return finish('ok')
+      }
+
+      const tagMatch = String(release.tag_name || '').trim().match(/^v?(\d+\.\d+\.\d+)$/)
+      if (!tagMatch) {
+        return finish('no-manifest')
+      }
+      const latestVersion = tagMatch[1]
+      const dmgAsset = assets.find((a) => /\.dmg$/i.test(String(a?.name || '')))
+      state.manifest = {
+        latestVersion,
+        minSupportedVersion: '1.0.0',
+        releaseNotes: String(release.body || ''),
+        downloadUrl: String(dmgAsset?.browser_download_url || release.html_url || ''),
+        dmgSha256: null,
+        publishedAt: Date.parse(String(release.published_at || '')) || Date.now(),
+      }
+      state.signedManifest = null
+      state.source = 'github-release'
+      state.verifiedSignature = false
+      state.releaseUrl = String(release.html_url || '') || null
+      if (state.download && state.download.version !== latestVersion) {
+        safeUnlink(state.download.dmgPath)
+        state.download = null
+      }
+      return finish('ok')
+    }
+
     if (!endpoint) {
       return {
         ok: false,
@@ -671,6 +816,9 @@ function createPolarisUpdater({
       payload: ver.payload,
       signature: ver.signature,
     }
+    state.source = 'server'
+    state.verifiedSignature = true
+    state.releaseUrl = null
     if (state.download && state.download.version !== ver.payload.latestVersion) {
       safeUnlink(state.download.dmgPath)
       state.download = null

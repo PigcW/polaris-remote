@@ -16,6 +16,9 @@ export interface UpdateViewModel {
   currentVersion: string
   status: 'idle' | 'latest' | 'available' | 'required' | 'unreachable' | 'rejected'
   statusText: string
+  source?: 'server' | 'github-signed' | 'github-release'
+  verifiedSignature?: boolean
+  releaseUrl?: string | null
   latestVersion: string | null
   minSupportedVersion: string | null
   releaseNotes: string
@@ -31,6 +34,51 @@ export interface NativeDisplayMode {
   height: number
   refreshRate: number
   hidpi?: boolean
+}
+
+export interface DirectConnectEndpoint {
+  kind: 'mesh' | 'lan' | 'ipv6'
+  label: string
+  host: string
+  port: number
+  wsUrl: string
+  iface: string
+}
+
+export interface DeviceIdentitySummary {
+  publicKeyHex: string
+  fingerprint: string
+}
+
+export interface WorkspaceCaSummary {
+  configured: boolean
+  isAdmin: boolean
+  workspaceId: string
+  workspaceName: string
+  rootPublicKeyHex: string
+  rootFingerprint: string
+  deviceCert: Record<string, any> | null
+  crl: Record<string, any> | null
+}
+
+export interface TrustedPeerRecord {
+  publicKeyHex: string
+  fingerprint: string
+  name: string
+  os: string
+  codeId: string
+  directUrl: string
+  trustedAt: number
+  lastSeenAt: number
+}
+
+export interface PeerAuthProof {
+  publicKeyHex: string
+  fingerprint?: string
+  signatureHex: string
+  timestampMs: number
+  deviceCert?: Record<string, any> | null
+  crl?: Record<string, any> | null
 }
 
 export interface NativeSystemInfo {
@@ -51,6 +99,8 @@ export interface NativeSystemInfo {
   streamerPolicy?: Record<string, any>
   abilityMap?: Record<string, any>
   capabilities?: Partial<PeerCapabilities>
+  deviceIdentity?: DeviceIdentitySummary
+  directEndpoints?: DirectConnectEndpoint[]
 }
 
 export interface NativeFsEntry {
@@ -450,6 +500,64 @@ export interface EasyRemoteNativeBridge {
     lastExitCode?: number | null
   }>
   getLocalActionToken?: () => Promise<{ ok: boolean; token?: string; error?: string }>
+  peerGetIdentity?: () => Promise<{
+    ok: boolean
+    publicKeyHex: string
+    fingerprint: string
+    directEndpoints?: DirectConnectEndpoint[]
+    workspace?: WorkspaceCaSummary
+  }>
+  peerListTrusted?: () => Promise<{ ok: boolean; peers: TrustedPeerRecord[] }>
+  peerTrust?: (peer: {
+    publicKeyHex: string
+    name?: string
+    os?: string
+    codeId?: string
+    directUrl?: string
+  }) => Promise<{ ok: boolean; peer?: TrustedPeerRecord; peers: TrustedPeerRecord[] }>
+  peerRevoke?: (publicKeyHex: string) => Promise<{ ok: boolean; removed?: boolean; peers: TrustedPeerRecord[] }>
+  peerSignChallenge?: (payload: {
+    sessionId: string
+    fromClientId: string
+    targetClientId: string
+    timestampMs?: number
+  }) => Promise<{ ok: boolean } & PeerAuthProof>
+  peerVerifyChallenge?: (payload: {
+    peerAuth: PeerAuthProof
+    sessionId: string
+    fromClientId: string
+    targetClientId: string
+  }) => Promise<{
+    ok: boolean
+    trusted: boolean
+    revoked?: boolean
+    trustSource?: 'workspace-ca' | 'pairwise' | 'revoked' | 'none'
+    workspaceId?: string
+    fingerprint?: string
+    reason?: string
+  }>
+  peerCreateWorkspace?: (opts?: {
+    workspaceName?: string
+    deviceName?: string
+    deviceOs?: string
+  }) => Promise<{ ok: boolean; workspace?: WorkspaceCaSummary; error?: string }>
+  peerIssueCert?: (opts: {
+    devicePublicKeyHex: string
+    deviceName?: string
+    deviceOs?: string
+    expiresAt?: number | null
+  }) => Promise<{ ok: boolean; inviteBundle?: string; cert?: Record<string, any>; error?: string }>
+  peerImportCert?: (bundle: string | Record<string, any>) => Promise<{
+    ok: boolean
+    workspace?: WorkspaceCaSummary
+    error?: string
+  }>
+  peerRevokeWorkspaceDevice?: (publicKeyHex: string) => Promise<{
+    ok: boolean
+    workspace?: WorkspaceCaSummary
+    crl?: Record<string, any>
+    error?: string
+  }>
   updateGetState?: () => Promise<{ ok: boolean; update?: UpdateViewModel; error?: string }>
   updateCheck?: (opts?: { endpoint?: string; trigger?: 'manual' | 'launch' | 'timer' }) => Promise<{ ok: boolean; result?: string; update?: UpdateViewModel; error?: string }>
   updateDownload?: (opts?: Record<string, any>) => Promise<{ ok: boolean; dmgPath?: string; update?: UpdateViewModel; error?: string }>
