@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" role="img" aria-label="EasyRemote 品牌标志 深色旗舰版">
+  <title>EasyRemote · 双屏交叠视界主标志 (暗夜钛银旗舰版)</title>
+  <defs>
+    <linearGradient id="er-dso-gm" x1="19" y1="10" x2="56" y2="37" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#848C9E" />
+      <stop offset="100%" stop-color="#464D5E" />
+    </linearGradient>
+    <linearGradient id="er-dso-ti" x1="8" y1="27" x2="45" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#C8CDD8" />
+    </linearGradient>
+    <linearGradient id="er-dso-gl" x1="19" y1="37" x2="45" y2="27" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4D88FF" />
+      <stop offset="100%" stop-color="#A8CCFF" />
+    </linearGradient>
+    <clipPath id="er-dso-clip-dark">
+      <rect x="8" y="27" width="37" height="27" rx="7" />
+    </clipPath>
+  </defs>
+  <!-- 右上远端深钛屏 -->
+  <rect x="19" y="10" width="37" height="27" rx="7" fill="url(#er-dso-gm)" />
+  <!-- 左下本地亮钛屏 -->
+  <rect x="8" y="27" width="37" height="27" rx="7" fill="url(#er-dso-ti)" />
+  <!-- 中央实时冰蓝交叠区 (26×10) -->
+  <rect x="19" y="10" width="37" height="27" rx="7" fill="url(#er-dso-gl)" clip-path="url(#er-dso-clip-dark)" />
+  <circle cx="40.5" cy="31.5" r="1.8" fill="#FFFFFF" fill-opacity="0.92" />
+</svg>

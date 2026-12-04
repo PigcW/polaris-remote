@@ -1,0 +1,754 @@
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { WebSocketServer } from 'ws'
+import {
+  getAllDevicePreferences,
+  getDevicePreferences,
+  setDevicePreferences,
+} from '../shared/configStore.mjs'
+import {
+  DEFAULT_DISCOVERY_PORT,
+  DEFAULT_SIGNALING_PORT,
+  getDefaultIceServers,
+} from '../shared/endpoints.mjs'
+import { API_PATHS, AUTH_HEADERS, ERROR_CODES, WS_TYPES } from '../shared/protocol.mjs'
+import { evaluateStreamerPolicy } from '../shared/streamerPolicy.mjs'
+import { testProxy } from '../runtime/subsystems/proxyManager.mjs'
+import { sendWakeOnLan } from '../runtime/subsystems/wolSender.mjs'
+import { RoomManager } from './roomManager.mjs'
+import { createAuthService } from './modules/authService.mjs'
+import { createRelayPoolService } from './modules/relayPoolService.mjs'
+import { createUpdateService } from './modules/updateService.mjs'
+import { createTunnelRelay } from './modules/tunnelRelay.mjs'
+import { createSecondScreenHub } from './modules/secondScreenHub.mjs'
+import { createLocalActionApi } from './modules/localActionApi.mjs'
+import { startDiscoveryBeacon } from './modules/discoveryBeacon.mjs'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+let APP_VERSION = '1.0.1'
+try {
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'))
+  if (typeof pkg.version === 'string' && pkg.version.trim()) {
+    APP_VERSION = pkg.version.trim()
+  }
+} catch {
+  // fallback to default APP_VERSION
+}
+const PORT = Number(process.env.EASYREMOTE_PORT || DEFAULT_SIGNALING_PORT)
+const DISCOVERY_PORT = Number(process.env.EASYREMOTE_DISCOVERY_PORT || DEFAULT_DISCOVERY_PORT)
+const HOST = '0.0.0.0'
+const AUTH_TOKEN = process.env.EASYREMOTE_AUTH_TOKEN || ''
+const TURN_URL = process.env.EASYREMOTE_TURN_URL || ''
+const TURN_SECRET = process.env.EASYREMOTE_TURN_SECRET || ''
+const SECOND_SCREEN_HTML_PATH = path.join(__dirname, 'secondScreenClient.html')
+
+const peersByClientId = new Map()
+const roomManager = new RoomManager()
+const relayStats = {
+  framesForwarded: 0,
+  bytesForwarded: 0,
+  channelMessagesForwarded: 0,
+}
+
+function getLanIps() {
+  const ifaces = os.networkInterfaces()
+  const ips = []
+  for (const list of Object.values(ifaces)) {
+    for (const item of list || []) {
+      if (item.family !== 'IPv4' || item.internal) continue
+      const addr = item.address
+      if (addr.startsWith('198.18.') || addr.startsWith('198.19.') || addr.startsWith('169.254.')) {
+        continue
+      }
+      ips.push(addr)
+    }
+  }
+  return ips.sort((a, b) => (a.startsWith('192.168.') ? -1 : b.startsWith('192.168.') ? 1 : 0))
+}
+
+function checkAuthRequest(req, reqUrl) {
+  if (!AUTH_TOKEN) return true
+  const qToken = reqUrl.searchParams.get('token')
+  const auth = req.headers.authorization || ''
+  if (qToken === AUTH_TOKEN || auth === `Bearer ${AUTH_TOKEN}`) return true
+  const accTok =
+    reqUrl.searchParams.get('accountToken') ||
+    (typeof authService?.extractAccountToken === 'function' ? authService.extractAccountToken(req) : '')
+  if (accTok && typeof authService?.verifyAccountToken === 'function' && authService.verifyAccountToken(accTok)) {
+    return true
+  }
+  return false
+}
+
+// Relay credential helpers handled by relayPoolService (multi-node + Cloudflare Realtime TURN)
+
+function sanitizePeer(p) {
+  return {
+    clientId: p.clientId,
+    codeId: p.codeId,
+    name: p.name,
+    os: p.os,
+    runtime: p.runtime,
+    accountId: p.accountId || '',
+    allowSameAccountControl: p.allowSameAccountControl !== false,
+    controlledBy: p.controlledBy || '',
+    controlledByClientId: p.controlledByClientId || '',
+    macAddress: p.macAddress || '',
+    specs: p.specs,
+    monitors: p.monitors,
+    allowAssist: p.allowAssist,
+    capabilities: p.capabilities,
+    abilityMap: p.abilityMap || null,
+    status: p.status,
+    ip: p.ip,
+    connectedAt: p.connectedAt,
+  }
+}
+
+function sendJson(ws, payload) {
+  if (ws && ws.readyState === ws.OPEN) {
+    ws.send(JSON.stringify(payload))
+  }
+}
+
+function findPeerByCodeId(codeId) {
+  const normalized = String(codeId || '').replace(/\s+/g, '')
+  for (const peer of peersByClientId.values()) {
+    if (peer.codeId.replace(/\s+/g, '') === normalized) {
+      return peer
+    }
+  }
+  return null
+}
+
+function readBodyJson(req) {
+  return new Promise((resolve) => {
+    let raw = ''
+    req.on('data', (chunk) => {
+      raw += chunk.toString('utf8')
+      if (raw.length > 1024 * 1024) raw = raw.slice(0, 1024 * 1024)
+    })
+    req.on('end', () => {
+      try {
+        resolve(raw ? JSON.parse(raw) : {})
+      } catch {
+        resolve({})
+      }
+    })
+  })
+}
+
+function sendHttpJson(res, status, payload) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
+  res.end(JSON.stringify(payload))
+}
+
+let broadcastPeers = () => {}
+
+const authService = createAuthService({
+  peersByClientId,
+  authToken: AUTH_TOKEN,
+  sendJson,
+  sendHttpJson,
+  readBodyJson,
+  onPeersUpdated: () => broadcastPeers(),
+})
+
+const updateService = createUpdateService({
+  authToken: AUTH_TOKEN,
+  readBodyJson,
+  sendHttpJson,
+})
+
+const relayPool = createRelayPoolService(process.env)
+
+broadcastPeers = () => {
+  const list = Array.from(peersByClientId.values())
+    .filter((p) => !p.ephemeral)
+    .map(sanitizePeer)
+  for (const peer of peersByClientId.values()) {
+    if (peer.ws.readyState === peer.ws.OPEN) {
+      const offlineDevices = peer.ephemeral
+        ? []
+        : authService.getOfflineDevicesForAccount(peer.accountId)
+      peer.ws.send(JSON.stringify({ type: WS_TYPES.PEERS_LIST, peers: list, offlineDevices }))
+    }
+  }
+}
+
+const tunnelRelay = createTunnelRelay({ relayStats })
+
+const secondScreenHub = createSecondScreenHub({
+  secondScreenHtmlPath: SECOND_SCREEN_HTML_PATH,
+  authToken: AUTH_TOKEN,
+  port: PORT,
+  getLanIps,
+  peersByClientId,
+  relayStats,
+  sendJson,
+  sendHttpJson,
+  readBodyJson,
+})
+
+const localActionApi = createLocalActionApi({
+  authToken: AUTH_TOKEN,
+  port: PORT,
+  discoveryPort: DISCOVERY_PORT,
+  getLanIps,
+  peersByClientId,
+  sanitizePeer,
+  sendJson,
+  sendHttpJson,
+  readBodyJson,
+})
+
+function handleSessionRequest(ws, selfPeer, msg) {
+  const target =
+    (msg.targetClientId && peersByClientId.get(msg.targetClientId)) ||
+    findPeerByCodeId(msg.targetCodeId)
+  if (!target) {
+    sendJson(ws, {
+      type: WS_TYPES.SESSION_ERROR,
+      sessionId: msg.sessionId,
+      code: ERROR_CODES.TARGET_OFFLINE,
+      message: '目标设备不在线或设备 ID 不存在',
+    })
+    return { ok: false, code: ERROR_CODES.TARGET_OFFLINE }
+  }
+
+  const sameAccount = Boolean(
+    selfPeer.accountId && target.accountId && selfPeer.accountId === target.accountId
+  )
+  if (sameAccount && target.allowSameAccountControl === false) {
+    sendJson(ws, {
+      type: WS_TYPES.SESSION_ERROR,
+      sessionId: msg.sessionId,
+      code: ERROR_CODES.SAME_ACCOUNT_CONTROL_DISABLED,
+      message: '被控端已关闭「允许同账号免确认控制本设备」',
+    })
+    return { ok: false, code: ERROR_CODES.SAME_ACCOUNT_CONTROL_DISABLED }
+  }
+
+  const bypassCodeForSameAccount = Boolean(
+    msg.requireCode && sameAccount && target.allowSameAccountControl !== false && !msg.assistCode
+  )
+
+  if (msg.requireCode && !bypassCodeForSameAccount) {
+    if (!target.allowAssist) {
+      sendJson(ws, {
+        type: WS_TYPES.SESSION_ERROR,
+        sessionId: msg.sessionId,
+        code: ERROR_CODES.ASSIST_DISABLED,
+        message: '被控端未开启「允许他人远程协助」',
+      })
+      return { ok: false, code: ERROR_CODES.ASSIST_DISABLED }
+    }
+    if (
+      target.assistCode &&
+      String(msg.assistCode || '').toUpperCase() !== target.assistCode.toUpperCase()
+    ) {
+      sendJson(ws, {
+        type: WS_TYPES.SESSION_ERROR,
+        sessionId: msg.sessionId,
+        code: ERROR_CODES.INVALID_CODE,
+        message: '设备验证码错误，请核对后重试',
+      })
+      return { ok: false, code: ERROR_CODES.INVALID_CODE }
+    }
+  }
+
+  const { room, displacedRoom } = roomManager.createRoom({
+    sessionId: msg.sessionId,
+    controllerClientId: selfPeer.clientId,
+    controlledClientId: target.clientId,
+    mode: msg.mode || 'control',
+    requireCode: Boolean(msg.requireCode && !bypassCodeForSameAccount),
+  })
+
+  if (displacedRoom) {
+    const displacedPeer = peersByClientId.get(displacedRoom.controllerClientId)
+    if (displacedPeer) {
+      sendJson(displacedPeer.ws, {
+        type: WS_TYPES.SESSION_TAKEOVER,
+        sessionId: displacedRoom.sessionId,
+        byClientId: selfPeer.clientId,
+        byName: selfPeer.name,
+        message: `您的会话已被 ${selfPeer.name} 顶替接管`,
+      })
+    }
+  }
+
+  const matchedCode = Boolean(
+    msg.requireCode &&
+      !bypassCodeForSameAccount &&
+      target.assistCode &&
+      String(msg.assistCode || '').toUpperCase() === target.assistCode.toUpperCase()
+  )
+  const autoAccept = (sameAccount && target.allowSameAccountControl !== false) || matchedCode
+  const reason = sameAccount ? 'same_account' : matchedCode ? 'assist_code' : 'confirmation'
+
+  sendJson(target.ws, {
+    type: WS_TYPES.SESSION_INCOMING,
+    sessionId: room.sessionId,
+    fromClientId: selfPeer.clientId,
+    fromAccountId: selfPeer.accountId || '',
+    fromName: selfPeer.name,
+    fromOs: selfPeer.os,
+    mode: room.mode,
+    sameAccount,
+    autoAccept,
+    reason,
+  })
+  return { ok: true, room }
+}
+
+const server = http.createServer(async (req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*')
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    `Content-Type, ${AUTH_HEADERS.AUTHORIZATION}, ${AUTH_HEADERS.ACCOUNT_TOKEN}`
+  )
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204)
+    res.end()
+    return
+  }
+
+  const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${PORT}`)
+  const pathname = reqUrl.pathname
+
+  if (await secondScreenHub.handlePublicHttpRoutes(req, res, pathname, reqUrl)) return
+  if (await localActionApi.handleLocalActionHttpRoutes(req, res, pathname, reqUrl)) return
+  if (await updateService.handleHttpRoutes(req, res, pathname)) return
+
+  // Public account login/registration/verify routes validate passwords/HMAC tokens directly
+  if (
+    (pathname === API_PATHS.AUTH_LOGIN || pathname === API_PATHS.AUTH_VERIFY) &&
+    (await authService.handleAuthHttpRoutes(req, res, pathname, reqUrl))
+  ) {
+    return
+  }
+
+  if (pathname === API_PATHS.HEALTH && req.method === 'GET') {
+    const authed = checkAuthRequest(req, reqUrl)
+    if (!authed) {
+      return sendHttpJson(res, 200, {
+        ok: true,
+        service: 'easyremote-signaling',
+        version: APP_VERSION,
+        turnEnabled: relayPool.hasAnyTurn(),
+        authMode: 'account',
+        authenticated: false,
+      })
+    }
+    return sendHttpJson(res, 200, {
+      ok: true,
+      service: 'easyremote-signaling',
+      version: APP_VERSION,
+      port: PORT,
+      clients: peersByClientId.size,
+      secondScreenSessions: secondScreenHub.secondScreenSessions.size,
+      lanIps: getLanIps(),
+      turnEnabled: relayPool.hasAnyTurn(),
+      authMode: 'account',
+      authenticated: true,
+      database: authService.getDbStats?.() || null,
+      rooms: roomManager.getSummary(),
+      relayStats,
+    })
+  }
+
+  if (!checkAuthRequest(req, reqUrl)) {
+    return sendHttpJson(res, 401, { ok: false, error: 'Unauthorized' })
+  }
+
+  if (pathname === API_PATHS.ICE_CREDENTIALS && req.method === 'GET') {
+    const user = reqUrl.searchParams.get('user') || 'easyremote'
+    const payload = await relayPool.resolveIceCredentials({ userId: user })
+    return sendHttpJson(res, 200, payload)
+  }
+
+  if (await secondScreenHub.handleProtectedHttpRoutes(req, res, pathname, reqUrl)) return
+  if (await authService.handleAuthHttpRoutes(req, res, pathname, reqUrl)) return
+
+  if (pathname === API_PATHS.DEVICE_LIST && req.method === 'GET') {
+    return sendHttpJson(res, 200, {
+      ok: true,
+      devices: Array.from(peersByClientId.values())
+        .filter((p) => !p.ephemeral)
+        .map(sanitizePeer),
+      serverTime: Date.now(),
+    })
+  }
+
+  if (pathname === API_PATHS.DEVICE_PREFERENCES) {
+    if (req.method === 'GET') {
+      const deviceId = reqUrl.searchParams.get('deviceId')
+      return sendHttpJson(res, 200, {
+        ok: true,
+        preferences: deviceId ? getDevicePreferences(deviceId) : getAllDevicePreferences(),
+      })
+    }
+    if (req.method === 'POST') {
+      const body = await readBodyJson(req)
+      const saved = setDevicePreferences(body.deviceId || body.codeId, body.preferences || body)
+      return sendHttpJson(res, 200, { ok: true, preferences: saved })
+    }
+  }
+
+  if (pathname === API_PATHS.TOOL_CONFIG && req.method === 'GET') {
+    const role = reqUrl.searchParams.get('role') || 'controller'
+    const platform = reqUrl.searchParams.get('platform') || 'macos'
+    return sendHttpJson(res, 200, {
+      ok: true,
+      ...evaluateStreamerPolicy({ role, platform }),
+    })
+  }
+
+  if (pathname === '/api/v1/room/create' && req.method === 'POST') {
+    const body = await readBodyJson(req)
+    const sessionId = body.sessionId || `room_${Date.now()}`
+    const target =
+      (body.targetClientId && peersByClientId.get(body.targetClientId)) ||
+      findPeerByCodeId(body.targetCodeId)
+    if (!target) {
+      return sendHttpJson(res, 404, { ok: false, code: ERROR_CODES.TARGET_OFFLINE, message: '目标设备不在线' })
+    }
+    const { room } = roomManager.createRoom({
+      sessionId,
+      controllerClientId: body.fromClientId || 'http-api',
+      controlledClientId: target.clientId,
+      mode: body.mode || 'control',
+      requireCode: Boolean(body.requireCode),
+    })
+    return sendHttpJson(res, 200, { ok: true, room })
+  }
+
+  if (pathname === '/api/v1/room/join/share/by_code' && req.method === 'POST') {
+    const body = await readBodyJson(req)
+    const target = findPeerByCodeId(body.codeId)
+    if (!target) {
+      return sendHttpJson(res, 404, { ok: false, code: ERROR_CODES.TARGET_OFFLINE, message: '设备码不在线' })
+    }
+    if (!target.allowAssist) {
+      return sendHttpJson(res, 403, { ok: false, code: ERROR_CODES.ASSIST_DISABLED, message: '未允许协助' })
+    }
+    if (
+      target.assistCode &&
+      String(body.assistCode || '').toUpperCase() !== target.assistCode.toUpperCase()
+    ) {
+      return sendHttpJson(res, 403, { ok: false, code: ERROR_CODES.INVALID_CODE, message: '验证码错误' })
+    }
+    return sendHttpJson(res, 200, { ok: true, target: sanitizePeer(target) })
+  }
+
+  if (pathname === '/api/v2/room/share/control_mode' && req.method === 'POST') {
+    const body = await readBodyJson(req)
+    const updated = roomManager.setControlMode(body.sessionId, body.mode || 'control')
+    if (!updated) return sendHttpJson(res, 404, { ok: false, error: 'room_not_found' })
+    const peer = peersByClientId.get(updated.controlledClientId)
+    if (peer) {
+      sendJson(peer.ws, {
+        type: WS_TYPES.SESSION_CONTROL_MODE,
+        sessionId: updated.sessionId,
+        mode: updated.mode,
+      })
+    }
+    return sendHttpJson(res, 200, { ok: true, room: updated })
+  }
+
+  if (pathname === API_PATHS.DEVICE_WOL && req.method === 'POST') {
+    const body = await readBodyJson(req)
+    try {
+      const wolRes = await sendWakeOnLan(body.macAddress, body.broadcastAddress || '255.255.255.255')
+      return sendHttpJson(res, 200, wolRes)
+    } catch (err) {
+      return sendHttpJson(res, 400, { ok: false, error: err?.message || String(err) })
+    }
+  }
+
+  if (pathname === '/api/v1/proxy/test' && req.method === 'POST') {
+    const body = await readBodyJson(req)
+    const probe = await testProxy(body)
+    return sendHttpJson(res, 200, probe)
+  }
+
+  return sendHttpJson(res, 404, { error: 'Not found' })
+})
+
+const wss = new WebSocketServer({ server, maxPayload: 32 * 1024 * 1024, perMessageDeflate: false })
+
+const FORWARDABLE_WS_TYPES = new Set([
+  WS_TYPES.SESSION_ACCEPT,
+  WS_TYPES.SESSION_REJECT,
+  WS_TYPES.SESSION_CLOSE,
+  WS_TYPES.SESSION_CONTROL_MODE,
+  'negotiate:info',
+  'webrtc:offer',
+  'webrtc:answer',
+  'webrtc:ice',
+  WS_TYPES.RELAY_FRAME,
+  WS_TYPES.RELAY_MEDIA_PACKET,
+  WS_TYPES.RELAY_CHANNEL,
+  'channel:rpc',
+  'channel:rpc_response',
+  'channel:event',
+])
+
+wss.on('connection', (ws, req) => {
+  req.socket?.setNoDelay?.(true)
+  const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${PORT}`)
+
+  if (reqUrl.pathname === API_PATHS.TUNNEL_WS) {
+    tunnelRelay.handleTunnelConnection(ws, reqUrl, checkAuthRequest(req, reqUrl))
+    return
+  }
+
+  const isSecondScreenPath = reqUrl.pathname === API_PATHS.SECOND_SCREEN_WS
+  const isSecondScreenHostPath = reqUrl.pathname === API_PATHS.SECOND_SCREEN_HOST_WS
+  if (!isSecondScreenPath && !checkAuthRequest(req, reqUrl)) {
+    ws.close(4001, 'Unauthorized')
+    return
+  }
+
+  const remoteIp =
+    (req.socket.remoteAddress || '127.0.0.1').replace('::ffff:', '') || '127.0.0.1'
+  let currentClientId = null
+  const ssState = {
+    attachedSecondScreenToken: null,
+    attachedHostSecondScreenToken: null,
+    wsReceiverId: isSecondScreenPath ? `r_${crypto.randomBytes(3).toString('hex')}` : null,
+  }
+
+  if (isSecondScreenHostPath) {
+    const ssTok = reqUrl.searchParams.get('ssToken') || ''
+    const sess = secondScreenHub.attachHostStream(ssTok)
+    if (!sess) {
+      ws.close(4004, 'Second screen session not found')
+      return
+    }
+    ssState.attachedHostSecondScreenToken = ssTok
+    sess.hostStreamWs = ws
+  }
+
+  sendJson(ws, {
+    type: WS_TYPES.WELCOME,
+    serverTime: Date.now(),
+    lanIps: getLanIps(),
+    port: PORT,
+    turnAvailable: Boolean(TURN_URL && TURN_SECRET),
+    streamerPolicy: evaluateStreamerPolicy({ role: 'controller' }),
+  })
+
+  ws.on('message', (raw, isBinary) => {
+    if (isBinary && secondScreenHub.handleBinaryMessage(ws, raw, ssState)) return
+
+    let msg
+    try {
+      msg = JSON.parse(raw.toString())
+    } catch {
+      return
+    }
+
+    if (msg.type === WS_TYPES.PING) {
+      sendJson(ws, { type: WS_TYPES.PONG, ts: msg.ts, serverTime: Date.now() })
+      return
+    }
+
+    if (secondScreenHub.handleWsMessage(ws, msg, ssState, remoteIp)) return
+
+    if (msg.type === WS_TYPES.REGISTER) {
+      currentClientId = msg.clientId
+      const existing = peersByClientId.get(currentClientId)
+      const claimedAccountId = String(msg.accountId || '').trim()
+      const verifiedAccountId = authService.resolveVerifiedAccountId(claimedAccountId, msg.accountToken)
+      const peer = {
+        ws,
+        clientId: msg.clientId,
+        codeId: msg.codeId,
+        name: msg.name || 'EasyRemote 设备',
+        os: msg.os || 'macos',
+        runtime: msg.runtime || 'web',
+        ephemeral: Boolean(msg.ephemeral),
+        accountId: verifiedAccountId,
+        accountVerified: Boolean(verifiedAccountId),
+        allowSameAccountControl: msg.allowSameAccountControl !== false,
+        controlledBy: existing?.controlledBy || '',
+        controlledByClientId: existing?.controlledByClientId || '',
+        macAddress: String(msg.macAddress || existing?.macAddress || ''),
+        specs: msg.specs || {},
+        monitors: msg.monitors || [],
+        allowAssist: Boolean(msg.allowAssist),
+        assistCode: msg.assistCode || '',
+        capabilities: msg.capabilities || {},
+        abilityMap: msg.abilityMap || null,
+        status: existing?.status || 'online',
+        ip: remoteIp,
+        connectedAt: existing?.connectedAt || Date.now(),
+      }
+      peersByClientId.set(currentClientId, peer)
+      sendJson(ws, { type: WS_TYPES.REGISTERED, peer: sanitizePeer(peer) })
+      if (claimedAccountId && !verifiedAccountId) {
+        sendJson(ws, {
+          type: WS_TYPES.AUTH_REQUIRED,
+          code: ERROR_CODES.INVALID_ACCOUNT_TOKEN,
+          message: '账号登录凭证无效或已过期，请重新登录',
+        })
+      }
+      if (peer.ephemeral) {
+        const list = Array.from(peersByClientId.values())
+          .filter((p) => !p.ephemeral)
+          .map(sanitizePeer)
+        sendJson(ws, { type: WS_TYPES.PEERS_LIST, peers: list, offlineDevices: [] })
+      } else {
+        authService.recordBoundDevice(peer)
+        broadcastPeers()
+      }
+      return
+    }
+
+    if (!currentClientId) return
+    const selfPeer = peersByClientId.get(currentClientId)
+    if (!selfPeer) return
+
+    if (msg.type === WS_TYPES.UPDATE_PEER) {
+      if (typeof msg.name === 'string') selfPeer.name = msg.name
+      if (typeof msg.accountId === 'string') {
+        const nextClaimed = msg.accountId.trim()
+        if (!nextClaimed) {
+          selfPeer.accountId = ''
+          selfPeer.accountVerified = false
+        } else {
+          const verifiedId = authService.resolveVerifiedAccountId(nextClaimed, msg.accountToken)
+          if (verifiedId) {
+            selfPeer.accountId = verifiedId
+            selfPeer.accountVerified = true
+          } else {
+            selfPeer.accountId = ''
+            selfPeer.accountVerified = false
+            sendJson(ws, {
+              type: WS_TYPES.AUTH_REQUIRED,
+              code: ERROR_CODES.INVALID_ACCOUNT_TOKEN,
+              message: '账号登录凭证无效或已过期，请重新登录',
+            })
+          }
+        }
+      }
+      if (typeof msg.macAddress === 'string') selfPeer.macAddress = msg.macAddress
+      if (typeof msg.allowSameAccountControl === 'boolean') {
+        selfPeer.allowSameAccountControl = msg.allowSameAccountControl
+      }
+      if (typeof msg.allowAssist === 'boolean') selfPeer.allowAssist = msg.allowAssist
+      if (typeof msg.assistCode === 'string') selfPeer.assistCode = msg.assistCode
+      if (typeof msg.status === 'string') selfPeer.status = msg.status
+      if (Array.isArray(msg.monitors)) selfPeer.monitors = msg.monitors
+      if (msg.abilityMap) selfPeer.abilityMap = msg.abilityMap
+      authService.recordBoundDevice(selfPeer)
+      broadcastPeers()
+      return
+    }
+
+    if (msg.type === WS_TYPES.SESSION_REQUEST) {
+      handleSessionRequest(ws, selfPeer, msg)
+      return
+    }
+
+    if (msg.type === WS_TYPES.SESSION_ACCEPT && msg.sessionId) {
+      const hadTrackedRoom = roomManager.roomsById.has(msg.sessionId)
+      const acceptedRoom = roomManager.acceptRoom(msg.sessionId)
+      if (hadTrackedRoom && !acceptedRoom) return
+      const controllerPeer = peersByClientId.get(acceptedRoom?.controllerClientId || msg.toClientId)
+      selfPeer.status = 'controlled'
+      selfPeer.controlledBy = controllerPeer?.name || ''
+      selfPeer.controlledByClientId = acceptedRoom?.controllerClientId || msg.toClientId || ''
+      broadcastPeers()
+    } else if (msg.type === WS_TYPES.SESSION_CLOSE && msg.sessionId) {
+      const closedRoom = roomManager.closeRoom(msg.sessionId, 'client_close')
+      if (closedRoom?.controlledClientId) {
+        const controlledPeer = peersByClientId.get(closedRoom.controlledClientId)
+        if (controlledPeer) {
+          controlledPeer.status = 'online'
+          controlledPeer.controlledBy = ''
+          controlledPeer.controlledByClientId = ''
+        }
+      }
+      broadcastPeers()
+    } else if (msg.type === WS_TYPES.SESSION_CONTROL_MODE && msg.sessionId) {
+      roomManager.setControlMode(msg.sessionId, msg.mode || 'control')
+    }
+
+    if (msg.type === WS_TYPES.RELAY_FRAME || msg.type === WS_TYPES.RELAY_MEDIA_PACKET) {
+      relayStats.framesForwarded += 1
+      relayStats.bytesForwarded +=
+        typeof msg.dataUrl === 'string'
+          ? msg.dataUrl.length
+          : typeof msg.base64 === 'string'
+            ? msg.base64.length
+            : 0
+    } else if (msg.type === WS_TYPES.RELAY_CHANNEL) {
+      relayStats.channelMessagesForwarded += 1
+    }
+
+    if (msg.type === WS_TYPES.LOCAL_ACTION_RESPONSE && msg.requestId) {
+      localActionApi.handleLocalActionResponse(msg)
+      return
+    }
+
+    if (FORWARDABLE_WS_TYPES.has(msg.type)) {
+      const target = peersByClientId.get(msg.toClientId)
+      if (target) {
+        sendJson(target.ws, { ...msg, fromClientId: selfPeer.clientId })
+      } else if (msg.type === 'channel:rpc' && msg.requestId) {
+        sendJson(ws, {
+          type: 'channel:rpc_response',
+          requestId: msg.requestId,
+          fromClientId: msg.toClientId,
+          ok: false,
+          error: '对端设备已离线',
+        })
+      }
+    }
+  })
+
+  ws.on('close', () => {
+    secondScreenHub.cleanupSocket(ws, ssState, currentClientId)
+    if (currentClientId) {
+      const affectedRooms = roomManager.cleanupPeerRooms(currentClientId)
+      for (const room of affectedRooms) {
+        const controlledPeer = peersByClientId.get(room.controlledClientId)
+        if (controlledPeer) {
+          controlledPeer.status = 'online'
+          controlledPeer.controlledBy = ''
+          controlledPeer.controlledByClientId = ''
+        }
+      }
+      const leavingPeer = peersByClientId.get(currentClientId)
+      peersByClientId.delete(currentClientId)
+      if (!leavingPeer?.ephemeral) {
+        broadcastPeers()
+      }
+    }
+  })
+})
+
+server.listen(PORT, HOST, () => {
+  const ips = getLanIps()
+  console.log(`[EasyRemote Signaling & Relay] listening on ws://localhost:${PORT}`)
+  if (ips.length > 0) {
+    console.log(
+      `[EasyRemote Signaling & Relay] LAN endpoints: ${ips.map((ip) => `ws://${ip}:${PORT}`).join(', ')}`
+    )
+  }
+  startDiscoveryBeacon({
+    port: PORT,
+    discoveryPort: DISCOVERY_PORT,
+    authToken: AUTH_TOKEN,
+    getLanIps,
+    peersByClientId,
+  })
+})

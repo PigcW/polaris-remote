@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none" role="img" aria-label="EasyRemote 应用图标 暗夜钛银">
+  <title>EasyRemote · Apple Pro 级应用图标与社交头像 (暗夜钛银版)</title>
+  <defs>
+    <linearGradient id="er-aid-bg" x1="256" y1="0" x2="256" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1B1E27" />
+      <stop offset="100%" stop-color="#06070A" />
+    </linearGradient>
+    <radialGradient id="er-aid-glow" cx="256" cy="96" r="280" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5E97FF" stop-opacity="0.16" />
+      <stop offset="100%" stop-color="#5E97FF" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="er-aid-rim" x1="256" y1="0" x2="256" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22" />
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.02" />
+    </linearGradient>
+    <linearGradient id="er-aid-gm" x1="19" y1="10" x2="56" y2="37" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#848C9E" />
+      <stop offset="100%" stop-color="#464D5E" />
+    </linearGradient>
+    <linearGradient id="er-aid-ti" x1="8" y1="27" x2="45" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#C8CDD8" />
+    </linearGradient>
+    <linearGradient id="er-aid-gl" x1="19" y1="37" x2="45" y2="27" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4D88FF" />
+      <stop offset="100%" stop-color="#A8CCFF" />
+    </linearGradient>
+    <clipPath id="er-aid-clip">
+      <rect x="8" y="27" width="37" height="27" rx="7" />
+    </clipPath>
+  </defs>
+
+  <rect x="0" y="0" width="512" height="512" rx="114" fill="url(#er-aid-bg)" />
+  <rect x="0" y="0" width="512" height="512" rx="114" fill="url(#er-aid-glow)" />
+  <rect x="2" y="2" width="508" height="508" rx="112" stroke="url(#er-aid-rim)" stroke-width="4" />
+
+  <g transform="translate(83.2, 83.2) scale(5.4)">
+    <rect x="19" y="10" width="37" height="27" rx="7" fill="url(#er-aid-gm)" />
+    <rect x="8" y="27" width="37" height="27" rx="7" fill="url(#er-aid-ti)" />
+    <rect x="19" y="10" width="37" height="27" rx="7" fill="url(#er-aid-gl)" clip-path="url(#er-aid-clip)" />
+    <circle cx="40.5" cy="31.5" r="1.8" fill="#FFFFFF" fill-opacity="0.92" />
+  </g>
+</svg>

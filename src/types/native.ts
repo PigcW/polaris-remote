@@ -1,0 +1,460 @@
+import { MonitorInfo, PeerCapabilities } from './remote'
+
+export interface UpdateDownloadProgress {
+  phase: 'idle' | 'downloading' | 'verifying_hash' | 'verifying_signature' | 'ready' | 'installing' | 'failed'
+  version: string | null
+  percent: number
+  receivedBytes: number
+  totalBytes: number
+  speedBps: number
+  etaSec: number | null
+  dmgPath: string | null
+  error: string | null
+}
+
+export interface UpdateViewModel {
+  currentVersion: string
+  status: 'idle' | 'latest' | 'available' | 'required' | 'unreachable' | 'rejected'
+  statusText: string
+  latestVersion: string | null
+  minSupportedVersion: string | null
+  releaseNotes: string
+  downloadUrl: string | null
+  dmgSha256: string | null
+  publishedAt: number | null
+  lastCheckedAt: string | null
+  download: UpdateDownloadProgress
+}
+
+export interface NativeDisplayMode {
+  width: number
+  height: number
+  refreshRate: number
+  hidpi?: boolean
+}
+
+export interface NativeSystemInfo {
+  hostname: string
+  os: 'macos' | 'windows' | 'linux'
+  osVersion: string
+  cpu: string
+  memory: string
+  networkCard: string
+  ip: string
+  macAddress?: string
+  accessibilityTrusted: boolean
+  screenRecordingStatus?: string
+  defaultSignalingUrl?: string
+  helperAvailable: boolean
+  monitors: MonitorInfo[]
+  hasTmux?: boolean
+  streamerPolicy?: Record<string, any>
+  abilityMap?: Record<string, any>
+  capabilities?: Partial<PeerCapabilities>
+}
+
+export interface NativeFsEntry {
+  id: string
+  name: string
+  isDir: boolean
+  sizeBytes: number
+  modifiedAt: string
+}
+
+export type PrivacyPermissionStatus =
+  | 'granted'
+  | 'denied'
+  | 'not-determined'
+  | 'restricted'
+  | 'unknown'
+
+export interface PrivacyPermissionsReport {
+  ok: boolean
+  platform: string
+  appPath: string
+  permissions: {
+    screenRecording: PrivacyPermissionStatus
+    accessibility: PrivacyPermissionStatus
+    inputMonitoring: PrivacyPermissionStatus
+    fullDiskAccess: PrivacyPermissionStatus
+  }
+}
+
+export interface ScannedPortService {
+  port: number
+  host: string
+  pid: number
+  processName: string
+  protocol: 'http' | 'tcp'
+  tag: string
+  title?: string
+  statusCode?: number
+  suggestedName: string
+}
+
+export interface EasyRemoteNativeBridge {
+  isElectron: boolean
+  platform: string
+  getSystemInfo: () => Promise<NativeSystemInfo>
+  getSystemMetrics: () => Promise<Record<string, any>>
+  getDiagnostics: () => Promise<Record<string, any>>
+  loadConfig: () => Promise<{ ok: boolean; config: Record<string, any> }>
+  saveConfig: (patch: Record<string, any>) => Promise<{ ok: boolean; config: Record<string, any> }>
+  syncRelayToken?: (opts?: { force?: boolean; sshHost?: string }) => Promise<{ ok: boolean; token?: string; source?: string; message?: string }>
+  getDevicePrefs: (deviceKey?: string) => Promise<{ ok: boolean; preferences: any }>
+  setDevicePrefs: (deviceKey: string, prefs: Record<string, any>) => Promise<{ ok: boolean; preferences: any }>
+  getStreamerPolicy: (opts?: Record<string, any>) => Promise<Record<string, any>>
+  detectSystemProxy: () => Promise<{ ok: boolean; systemProxy: Record<string, any> }>
+  testProxy: (params: { host: string; port: string | number }) => Promise<{ ok: boolean; latencyMs: number; message: string }>
+  applyProxy: (settings: Record<string, any>) => Promise<{ ok: boolean; applied: Record<string, any> }>
+  sendWol: (macAddress: string, broadcastAddress?: string) => Promise<{ ok: boolean }>
+  probeBackboneNodes: (nodes: Array<Record<string, any>>) => Promise<Array<Record<string, any>>>
+  probeStunServers?: (pool?: Array<Record<string, any>>) => Promise<{
+    ok: boolean
+    servers: Array<{
+      id: string
+      name: string
+      region: string
+      url: string
+      ok: boolean
+      rttMs: number
+      selected?: boolean
+      resolvedIp?: string
+      error?: string
+    }>
+    recommendedUrls: string[]
+  }>
+  discoverLanSignaling?: (opts?: { accountId?: string; timeoutMs?: number }) => Promise<{
+    ok: boolean
+    servers: Array<{
+      url: string
+      host: string
+      port: number
+      hostname: string
+      rttMs: number
+      clients: number
+      sameAccountMatch: boolean
+      onlineAccounts?: string[]
+      requiresAuth?: boolean
+      isLocalHost?: boolean
+    }>
+  }>
+  startNativeMediaStream: (opts: Record<string, any>) => Promise<{ ok: boolean; streamId?: string; error?: string }>
+  stopNativeMediaStream: (streamId: string) => Promise<{ ok: boolean }>
+  requestNativeKeyframe: (streamId: string) => Promise<{ ok: boolean }>
+  reconfigureNativeMediaStream?: (streamId: string, opts: { bitrate?: number; fps?: number; width?: number; height?: number; displayId?: number }) => Promise<{ ok: boolean }>
+  setCloseAction?: (action: 'hide' | 'quit') => Promise<{ ok: boolean }>
+  setAutoStart?: (enabled: boolean) => Promise<{ ok: boolean }>
+  openPath?: (dirPath: string) => Promise<{ ok: boolean; path?: string; error?: string }>
+  launchApp?: (appName: string) => Promise<{ ok: boolean; error?: string }>
+  powerAction?: (action: 'restart' | 'shutdown') => Promise<{ ok: boolean; error?: string }>
+  onMediaPacket: (cb: (pkt: { streamId: string; packetType: number; codecId: number; timestampMs: number; base64?: string; bytes?: Uint8Array; framesSent?: number; status?: Record<string, any> }) => void) => () => void
+  drawOverlay: (payload: { action: 'stroke' | 'clear' | 'close'; stroke?: { color: string; width: number; points: Array<{ nx: number; ny: number }> } }) => Promise<{ ok: boolean }>
+  saveScreenshot: (payload: { fileName: string; base64: string; targetDir?: string }) => Promise<{ ok: boolean; path: string; sizeBytes: number }>
+  setWindowFullscreen?: (fullscreen: boolean) => Promise<{ ok: boolean; fullscreen?: boolean }>
+  setWindowAlwaysOnTop?: (enabled: boolean) => Promise<{ ok: boolean; alwaysOnTop?: boolean }>
+  openDesktopWindow?: (params: {
+    deviceId?: string
+    clientId?: string
+    name: string
+    ip?: string
+    os?: string
+    isLocal?: boolean
+    signalUrl?: string
+  }) => Promise<{ ok: boolean; reused?: boolean }>
+  openPipWindow?: (params: {
+    deviceId?: string
+    clientId?: string
+    name: string
+    ip?: string
+    os?: string
+    isLocal?: boolean
+    signalUrl?: string
+    aspectRatio?: number
+  }) => Promise<{ ok: boolean; reused?: boolean }>
+  setWindowOpacity?: (opacity: number) => Promise<{ ok: boolean; opacity?: number }>
+  setWindowAspectRatio?: (ratio: number) => Promise<{ ok: boolean; ratio?: number }>
+  setWindowContentProtection?: (enabled: boolean) => Promise<{ ok: boolean; enabled?: boolean }>
+  setSystemHotkeyCapture?: (enabled: boolean) => Promise<{ ok: boolean; enabled?: boolean; method?: string }>
+  setDeviceUnlockPassword?: (deviceKey: string, password: string) => Promise<{ ok: boolean; hasPassword: boolean }>
+  hasDeviceUnlockPassword?: (deviceKey: string) => Promise<{ ok: boolean; hasPassword: boolean }>
+  promptTouchIdUnlock?: (deviceKey: string, reason?: string) => Promise<{ ok: boolean; password?: string; cancelled?: boolean; error?: string }>
+  onFullscreenChanged?: (cb: (payload: { fullscreen: boolean }) => void) => () => void
+  getCaptureSourceId: (targetDisplayId?: number) => Promise<{ ok: boolean; sourceId?: string; name?: string; displayId?: number; width?: number; height?: number; scaleFactor?: number; pixelWidth?: number; pixelHeight?: number; matchedTarget?: boolean; screenRecordingStatus?: string; error?: string }>
+  captureDisplayFrame?: (opts?: { targetDisplayId?: number; maxEdge?: number; quality?: number }) => Promise<{ ok: boolean; dataUrl?: string; width?: number; height?: number; matchedTarget?: boolean; screenRecordingStatus?: string; error?: string }>
+  selectCaptureDisplay: (index: number) => Promise<{ ok: boolean; selectedMonitorIndex: number }>
+  injectInput: (cmd: Record<string, unknown>) => Promise<{ ok: boolean; trusted?: boolean; [k: string]: any }>
+  setPrivacyScreen: (opts: { mode: string; screensaverPreset?: string; customWallpaper?: string }) => Promise<{ ok: boolean; active: boolean }>
+  setPrivacyUnlockShortcut?: (shortcut: string) => Promise<{ ok: boolean; shortcut: string }>
+  onPrivacyDismissed: (cb: (payload: { reason: string }) => void) => () => void
+  setSystemMute: (muted: boolean) => Promise<{ ok: boolean; muted?: boolean }>
+  createVirtualDisplay: (opts: { width: number; height: number; refreshRate?: number; hiDPI?: boolean; name?: string; extraModes?: Array<{ width: number; height: number }> }) => Promise<{ ok: boolean; displayId?: number; logicalWidth?: number; logicalHeight?: number; pixelWidth?: number; pixelHeight?: number; actualHiDPI?: boolean; error?: string }>
+  switchVirtualDisplayMode?: (opts: { displayId: number; width: number; height: number; hiDPI?: boolean; refreshRate?: number; extraModes?: Array<{ width: number; height: number }> }) => Promise<{ ok: boolean; ready?: boolean; displayId?: number; logicalWidth?: number; logicalHeight?: number; pixelWidth?: number; pixelHeight?: number; actualHiDPI?: boolean; error?: string }>
+  removeVirtualDisplay: (displayId?: number) => Promise<{ ok: boolean; virtualCount?: number }>
+  clipboardRead: () => Promise<{ ok: boolean; text: string }>
+  clipboardWrite: (text: string) => Promise<{ ok: boolean }>
+  clipboardWriteImage?: (base64: string) => Promise<{ ok: boolean }>
+  clipboardWriteFile?: (payload: { fileName: string; base64: string; targetDir?: string }) => Promise<{ ok: boolean; path?: string }>
+  setClipboardSync: (enabled: boolean) => Promise<{ ok: boolean; enabled: boolean }>
+  onClipboardChanged: (
+    cb: (payload: {
+      kind?: 'text' | 'image' | 'file' | 'file_ref'
+      text?: string
+      pngBase64?: string
+      filePath?: string
+      fileName?: string
+      fileBase64?: string
+      sizeBytes?: number
+      hash: string
+      ts: number
+    }) => void
+  ) => () => void
+  openAccessibilitySettings: () => Promise<{ ok: boolean }>
+  openScreenRecordingSettings: () => Promise<{ ok: boolean }>
+  openInputMonitoringSettings?: () => Promise<{ ok: boolean }>
+  openFullDiskAccessSettings?: () => Promise<{ ok: boolean }>
+  revealAppInFinder?: () => Promise<{ ok: boolean; path?: string }>
+  checkPrivacyPermissions?: () => Promise<PrivacyPermissionsReport>
+  requestAllPrivacyPermissions?: () => Promise<{
+    ok: boolean
+    openedPane?: string | null
+    appPath?: string
+    permissions?: PrivacyPermissionsReport['permissions']
+  }>
+  fsList: (dirPath: string) => Promise<{ path: string; home: string; items: NativeFsEntry[] }>
+  fsListRecursive?: (dirPath: string) => Promise<{
+    ok: boolean
+    root: string
+    rootName: string
+    files: Array<{ relPath: string; relSubdir: string; name: string; fullPath: string; sizeBytes: number }>
+    emptyDirs: string[]
+    truncated?: boolean
+  }>
+  fsMkdir: (parentDir: string, name: string) => Promise<{ ok: boolean; path: string }>
+  fsRemove?: (targetPath: string) => Promise<{ ok: boolean; path: string }>
+  fsRename?: (targetPath: string, newName: string) => Promise<{ ok: boolean; oldPath: string; newPath: string; name: string }>
+  fsRead: (filePath: string, offset?: number, length?: number) => Promise<{ ok: boolean; name: string; sizeBytes: number; offset?: number; eof?: boolean; base64: string }>
+  fsWrite: (targetDir: string, fileName: string, base64: string) => Promise<{ ok: boolean; path: string; sizeBytes: number }>
+  fsTransferInit: (params: Record<string, any>) => Promise<Record<string, any>>
+  fsTransferChunk: (params: Record<string, any>) => Promise<Record<string, any>>
+  fsTransferComplete: (params: Record<string, any>) => Promise<Record<string, any>>
+  recordingStart?: (params?: { fileName?: string; baseDir?: string }) => Promise<{ ok: boolean; recordingId?: string; path?: string; error?: string }>
+  recordingAppend?: (params: { recordingId: string; base64: string }) => Promise<{ ok: boolean; bytesWritten?: number }>
+  recordingFinish?: (params: { recordingId: string }) => Promise<{ ok: boolean; path?: string; sizeBytes?: number; error?: string }>
+  termCheckEnv: () => Promise<{
+    ok: boolean
+    hasTmux: boolean
+    hasPty?: boolean
+    hasRustPty?: boolean
+    rustPtyVersion?: string
+    ptyBackend?: string
+    tmuxVersion?: string
+    defaultShell: string
+  }>
+  termList: () => Promise<{
+    ok: boolean
+    hasTmux: boolean
+    hasPty?: boolean
+    hasRustPty?: boolean
+    rustPtyVersion?: string
+    ptyBackend?: string
+    tmuxVersion?: string
+    sessions: Array<{
+      id: string
+      name: string
+      isTmux: boolean
+      isPty?: boolean
+      windows?: number
+      attached?: boolean
+      cols?: number
+      rows?: number
+      cwd?: string
+      shell?: string
+      createdAt?: number
+      lastActivityAt?: number
+    }>
+  }>
+  termOpen: (
+    termId: string,
+    cwd?: string,
+    name?: string,
+    opts?: { cols?: number; rows?: number; useTmux?: boolean | 'auto'; attachExisting?: boolean }
+  ) => Promise<{
+    ok: boolean
+    termId?: string
+    name?: string
+    shell: string
+    cwd?: string
+    cols?: number
+    rows?: number
+    hasTmux?: boolean
+    isTmux?: boolean
+    isPty?: boolean
+    scrollback?: string
+  }>
+  termAttach: (
+    termId: string,
+    opts?: { cols?: number; rows?: number; replay?: boolean }
+  ) => Promise<{
+    ok: boolean
+    termId?: string
+    name?: string
+    shell?: string
+    cwd?: string
+    cols?: number
+    rows?: number
+    isTmux?: boolean
+    isPty?: boolean
+    scrollback?: string
+    error?: string
+  }>
+  termResize: (termId: string, cols: number, rows: number) => Promise<{ ok: boolean; cols?: number; rows?: number }>
+  termRename: (termId: string, name: string) => Promise<{ ok: boolean; termId?: string; name?: string; error?: string }>
+  termInput: (termId: string, data: string) => Promise<{ ok: boolean; error?: string }>
+  termDetach: (termId: string) => Promise<{ ok: boolean }>
+  termKill: (termId: string) => Promise<{ ok: boolean }>
+  termClose: (termId: string, opts?: { detachOnly?: boolean }) => Promise<{ ok: boolean }>
+  onTermOutput: (cb: (payload: { termId: string; data: string }) => void) => () => void
+  onTermExit: (cb: (payload: { termId: string; code: number }) => void) => () => void
+  openTerminalWindow: (params: {
+    deviceId?: string
+    clientId?: string
+    name: string
+    ip?: string
+    os?: string
+    isLocal?: boolean
+    signalUrl?: string
+    sessionId?: string
+  }) => Promise<{ ok: boolean; reused?: boolean }>
+  chromeCheckEnv: () => Promise<{
+    ok: boolean
+    hasChrome: boolean
+    chromePath?: string | null
+    running: boolean
+    port: number
+    headless: boolean
+    profileDir: string
+    browserVersion?: string
+    activeTargetId?: string | null
+  }>
+  chromeStart: (opts?: { headless?: boolean; port?: number; initialUrl?: string; restart?: boolean }) => Promise<{
+    ok: boolean
+    running?: boolean
+    port?: number
+    headless?: boolean
+    browserVersion?: string
+    tabs?: Array<{ id: string; title: string; url: string; faviconUrl?: string }>
+    error?: string
+  }>
+  chromeStop: () => Promise<{ ok: boolean; running: boolean }>
+  chromeListTabs: () => Promise<{ ok: boolean; tabs: Array<{ id: string; title: string; url: string; faviconUrl?: string }> }>
+  chromeOpenTab: (url?: string) => Promise<{ ok: boolean; tab?: any; tabs?: any[]; error?: string }>
+  chromeCloseTab: (targetId: string) => Promise<{ ok: boolean; tabs?: any[]; error?: string }>
+  chromeAttachTab: (targetId: string, opts?: { width?: number; height?: number; quality?: number }) => Promise<{
+    ok: boolean
+    targetId?: string
+    width?: number
+    height?: number
+    url?: string
+    title?: string
+    canGoBack?: boolean
+    canGoForward?: boolean
+    error?: string
+  }>
+  chromeDetachTab: () => Promise<{ ok: boolean }>
+  chromeNavigate: (targetId: string, url: string) => Promise<{ ok: boolean; url?: string; error?: string }>
+  chromeNavAction: (targetId: string, action: 'back' | 'forward' | 'reload' | 'stop' | 'screenshot') => Promise<{ ok: boolean; data?: string }>
+  chromeResize: (targetId: string, width: number, height: number) => Promise<{ ok: boolean }>
+  chromeInput: (targetId: string, ev: Record<string, any>) => Promise<{ ok: boolean }>
+  chromeAckFrame?: (
+    targetId: string,
+    ack: { frameSeq: number; ts?: number }
+  ) => Promise<{
+    ok: boolean
+    ackRttMs?: number
+    lastRttMs?: number
+    windowSize?: number
+    inFlight?: number
+    droppedFrames?: number
+  }>
+  onChromeFrame: (
+    cb: (payload: {
+      targetId: string
+      data: string
+      width: number
+      height: number
+      ts: number
+      frameSeq?: number
+      droppedFrames?: number
+      windowSize?: number
+      inFlight?: number
+      ackRttMs?: number
+    }) => void
+  ) => () => void
+  onChromeState: (cb: (payload: { targetId: string; url: string; title: string; canGoBack: boolean; canGoForward: boolean; loadError?: string | null }) => void) => () => void
+  onChromeStopped: (cb: (payload: { reason?: string; code?: number }) => void) => () => void
+  openChromeWindow: (params: {
+    deviceId?: string
+    clientId?: string
+    name: string
+    ip?: string
+    os?: string
+    isLocal?: boolean
+    signalUrl?: string
+  }) => Promise<{ ok: boolean; reused?: boolean }>
+  portScan?: (opts?: { forceRefresh?: boolean }) => Promise<{
+    ok: boolean
+    platform?: string
+    scannedAt?: number
+    cached?: boolean
+    services: ScannedPortService[]
+    error?: string
+  }>
+  portStartLocal: (ruleId: string, localPort: number) => Promise<{ ok: boolean; localPort: number }>
+  portAttachBinary?: (
+    ruleId: string,
+    connId: string,
+    tunnelWsUrl: string
+  ) => Promise<{ ok: boolean; mode?: 'binary'; error?: string }>
+  portResumeLegacy?: (
+    ruleId: string,
+    connId: string
+  ) => Promise<{ ok: boolean; mode?: 'legacy'; error?: string }>
+  portStopLocal: (ruleId: string) => Promise<{ ok: boolean }>
+  portWriteLocal: (ruleId: string, connId: string, base64: string) => Promise<{ ok: boolean }>
+  portCloseLocal: (ruleId: string, connId: string) => Promise<{ ok: boolean }>
+  onLocalPortConnect: (cb: (payload: { ruleId: string; connId: string }) => void) => () => void
+  onLocalPortData: (cb: (payload: { ruleId: string; connId: string; base64: string }) => void) => () => void
+  onLocalPortClosed: (cb: (payload: { ruleId: string; connId: string }) => void) => () => void
+  onLocalPortStats?: (cb: (payload: { ruleId: string; bytes: number }) => void) => () => void
+  remotePortOpen: (
+    connId: string,
+    host: string,
+    port: number,
+    opts?: { tunnelWsUrl?: string; signalUrl?: string }
+  ) => Promise<{ ok: boolean; mode?: 'binary' | 'json'; code?: string; error?: string; fallbackReason?: string }>
+  remotePortWrite: (connId: string, base64: string) => Promise<{ ok: boolean }>
+  remotePortClose: (connId: string) => Promise<{ ok: boolean }>
+  onRemotePortData: (cb: (payload: { connId: string; base64: string }) => void) => () => void
+  onRemotePortClosed: (cb: (payload: { connId: string }) => void) => () => void
+  setPreventSleep: (enabled: boolean) => Promise<{ ok: boolean; active: boolean }>
+  lockScreen: () => Promise<{ ok: boolean }>
+  getLocalActionToken?: () => Promise<{ ok: boolean; token?: string; error?: string }>
+  updateGetState?: () => Promise<{ ok: boolean; update?: UpdateViewModel; error?: string }>
+  updateCheck?: (opts?: { endpoint?: string; trigger?: 'manual' | 'launch' | 'timer' }) => Promise<{ ok: boolean; result?: string; update?: UpdateViewModel; error?: string }>
+  updateDownload?: (opts?: Record<string, any>) => Promise<{ ok: boolean; dmgPath?: string; update?: UpdateViewModel; error?: string }>
+  updateInstall?: (opts?: Record<string, any>) => Promise<{ ok: boolean; mode?: 'relaunch' | 'finder'; dmgPath?: string; version?: string; message?: string; error?: string }>
+  updateOpenDmg?: () => Promise<{ ok: boolean; dmgPath?: string; error?: string }>
+  onUpdateStateChanged?: (cb: (update: UpdateViewModel) => void) => () => void
+  updateTrayStatus?: (status: {
+    online?: boolean
+    localId?: string
+    activeControlledCount?: number
+  }) => Promise<{ ok: boolean }>
+}
+
+declare global {
+  interface Window {
+    easyRemoteNative?: EasyRemoteNativeBridge
+  }
+}

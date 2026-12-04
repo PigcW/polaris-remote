@@ -1,0 +1,52 @@
+{
+  "name": "easyremote",
+  "private": true,
+  "version": "1.0.1",
+  "type": "module",
+  "main": "electron/main.cjs",
+  "bin": {
+    "easyremote-cli": "./cli/easyremote-cli.mjs"
+  },
+  "scripts": {
+    "server": "node server/index.mjs",
+    "daemon": "node runtime/daemon.mjs",
+    "service": "node runtime/service.mjs",
+    "host:server": "node runtime/hostServer.mjs",
+    "cli": "node cli/easyremote-cli.mjs",
+    "build:native": "mkdir -p native/bin && clang++ -std=c++17 -O2 -ObjC++ -fobjc-arc -shared -undefined dynamic_lookup -I/opt/homebrew/include/node native/macos/easyremote_input_addon.mm -o native/bin/easyremote_input.node -framework ApplicationServices -framework AppKit -framework CoreFoundation -framework CoreAudio -framework IOKit && swiftc -O native/macos/EasyRemoteInputHelper.swift -o native/bin/easyremote-input-helper -framework ApplicationServices -framework AppKit && swiftc -O -parse-as-library native/macos/EasyRemoteMediaEngine.swift -o native/bin/easyremote-media-engine -framework ScreenCaptureKit -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreImage -framework CoreGraphics -framework AVFoundation -framework Foundation",
+    "pack:mac": "bash scripts/pack-mac-app.sh",
+    "install:launchd": "bash scripts/install-launchd.sh",
+    "dev:web": "vite",
+    "dev": "concurrently -k -n signal,web -c cyan,blue \"npm run server\" \"npm run dev:web\"",
+    "electron:dev": "concurrently -k -n signal,web,app -c cyan,blue,green \"npm run server\" \"npm run dev:web\" \"wait-on http://localhost:5173 && ELECTRON_START_URL=http://localhost:5173 electron .\"",
+    "electron:start": "npm run build && electron .",
+    "build": "tsc -b && vite build",
+    "test:contracts": "node tests/protocol-contract.test.mjs && node tests/update-system.test.mjs && node tests/relay-pool.test.mjs",
+    "release:keygen": "node scripts/release-update.mjs keygen",
+    "release:bump": "node scripts/bump-version.mjs",
+    "release:update": "node scripts/release-update.mjs",
+    "release:ship": "node scripts/ship-release.mjs"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/addon-web-links": "^0.12.0",
+    "@xterm/xterm": "^6.0.0",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "ws": "^8.18.2"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.7",
+    "@types/react": "^19.1.4",
+    "@types/react-dom": "^19.1.5",
+    "@types/ws": "^8.18.1",
+    "@vitejs/plugin-react": "^4.5.0",
+    "concurrently": "^9.1.2",
+    "electron": "^35.1.5",
+    "tailwindcss": "^4.1.7",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "wait-on": "^8.0.3"
+  }
+}

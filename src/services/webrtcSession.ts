@@ -1,0 +1,1725 @@
+import { LiveStreamStats, TransportPath, VideoQuality } from '../types/remote'
+import { getDefaultStunIceServers } from '../../shared/endpoints.mjs'
+import { isAllowedCandidateLine } from '../../shared/iceCandidateFilter.mjs'
+import { computeSoftBweStep, createSoftBweState, type SoftBweState } from '../../shared/softBwe.mjs'
+import { SignalingClient } from './signalingClient'
+
+export { isAllowedCandidateLine }
+import {
+  splitWebRtcBinaryFragments,
+  WebRtcBinaryMediaReassembler,
+} from './nativeMediaTransport'
+
+export const STREAMER_CHANNELS = {
+  CONTROL: 'CONTROL_DATA_CHANNEL',
+  MOUSE_MOVE: 'MOUSE_MOVE_CHANNEL',
+  BINARY: 'BINARY_DATA_CHANNEL',
+  TEXT: 'TEXT_DATA_CHANNEL',
+  STREAMER: 'STREAMER_DATA_CHANNEL',
+} as const
+
+export interface RelayFramePayload {
+  dataUrl: string
+  width: number
+  height: number
+  ts: number
+  seq: number
+}
+
+function isLanUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url)
+    const h = parsed.hostname
+    if (h === 'localhost' || h === '127.0.0.1' || h === '::1') return true
+    if (h.startsWith('192.168.') || h.startsWith('10.')) return true
+    const m = h.match(/^172\.(\d+)\./)
+    if (m) {
+      const second = Number(m[1])
+      if (second >= 16 && second <= 31) return true
+    }
+    return false
+  } catch {
+    return true
+  }
+}
+
+const PUBLIC_STUN_SERVERS: RTCIceServer[] = getDefaultStunIceServers(4)
+
+function getRtcConfig(
+  lanOnly: boolean,
+  extraServers: RTCIceServer[] = [],
+  baseStunServers: RTCIceServer[] = PUBLIC_STUN_SERVERS
+): RTCConfiguration {
+  if (lanOnly) {
+    return {
+      bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require',
+      iceServers: [],
+    }
+  }
+  const merged: RTCIceServer[] = []
+  const seenUrls = new Set<string>()
+  for (const srv of [...baseStunServers, ...extraServers]) {
+    if (!srv?.urls) continue
+    const key = Array.isArray(srv.urls) ? srv.urls.join(',') : String(srv.urls)
+    if (!key || seenUrls.has(key)) continue
+    seenUrls.add(key)
+    merged.push(srv)
+  }
+  return {
+    bundlePolicy: 'max-bundle',
+    rtcpMuxPolicy: 'require',
+    iceServers: merged,
+  }
+}
+
+export interface RelayPolicyInfo {
+  relayBitrateCapKbps: number
+  relayPreferHevc: boolean
+  relayNodes: Array<{ id: string; name: string; region: string }>
+}
+
+function isAllowedIceCandidate(candidate: RTCIceCandidateInit | null, lanOnly: boolean): boolean {
+  const cand = candidate?.candidate || ''
+  if (!cand) return true
+  return isAllowedCandidateLine(cand, lanOnly)
+}
+
+function scrubSdpCandidates(sdp: string | undefined, lanOnly: boolean): string | undefined {
+  if (!sdp) return sdp
+  return sdp
+    .split(/\r?\n/)
+    .filter((line) => {
+      if (!line.startsWith('a=candidate:')) return true
+      return isAllowedCandidateLine(line, lanOnly)
+    })
+    .join('\r\n')
+}
+
+function boostVideoSdpBitrate(
+  sdp: string | undefined,
+  startKbps = 18000,
+  minKbps = 8000,
+  maxKbps = 50000
+): string | undefined {
+  if (!sdp) return sdp
+  const lines = sdp.split(/\r?\n/)
+  const out: string[] = []
+  let inVideo = false
+  let injectedBw = false
+
+  for (const line of lines) {
+    if (line.startsWith('m=video ')) {
+      inVideo = true
+      injectedBw = false
+      out.push(line)
+      continue
+    }
+    if (line.startsWith('m=')) {
+      inVideo = false
+      out.push(line)
+      continue
+    }
+    if (inVideo && line.startsWith('b=AS:')) {
+      injectedBw = true
+      out.push(`b=AS:${maxKbps}`)
+      continue
+    }
+    if (inVideo && line.startsWith('c=IN ') && !injectedBw) {
+      out.push(line)
+      out.push(`b=AS:${maxKbps}`)
+      injectedBw = true
+      continue
+    }
+    if (inVideo && line.startsWith('a=fmtp:') && !line.includes('apt=') && !line.includes('x-google-start-bitrate')) {
+      const sep = line.includes(' ') ? ';' : ' '
+      out.push(
+        `${line}${sep}x-google-start-bitrate=${startKbps};x-google-min-bitrate=${minKbps};x-google-max-bitrate=${maxKbps}`
+      )
+      continue
+    }
+    out.push(line)
+  }
+  return out.join('\r\n')
+}
+
+export class WebRTCSessionManager {
+  private pc: RTCPeerConnection | null = null
+  private channels = new Map<string, RTCDataChannel>()
+  private localStream: MediaStream | null = null
+  private pendingHostStream: MediaStream | null = null
+  private statsTimer: number | null = null
+  private relayFallbackTimer: number | null = null
+  private relayCaptureTimer: number | null = null
+  private relayVideoEl: HTMLVideoElement | null = null
+  private relayCanvasEl: HTMLCanvasElement | null = null
+  private relaySeq = 0
+  private relayQuality = 0.68
+  private relayFps = 18
+  private relayMaxWidth = 1920
+  private relayBytesAccum = 0
+  private relayFramesAccum = 0
+  private relayLastStatsTs = Date.now()
+  private lastBytes = 0
+  private lastTs = 0
+  private signaling: SignalingClient
+  private remoteClientId: string | null = null
+  private sessionId: string | null = null
+  private role: 'controller' | 'host' | null = null
+  private transportPath: TransportPath = 'p2p-lan'
+  private forceTurnRelay = false
+  private activeRelayPolicy: RelayPolicyInfo | null = null
+  private relayCapApplied = false
+  private fallbackIceEndpoint: { httpBase: string; token?: string; accountToken?: string } | null = null
+  private negotiatedAbilities: Record<string, boolean> = {}
+  private preferredStunUrls: string[] = []
+  private customRelayServers: RTCIceServer[] = []
+  private preferCustomRelayFirst = true
+  private micStream: MediaStream | null = null
+  private micAudioCtx: AudioContext | null = null
+  private micProcessor: ScriptProcessorNode | null = null
+  private binaryReassembler = new WebRtcBinaryMediaReassembler()
+  private binaryMediaSeq = 0
+  private pendingRemoteIce: Array<{ sessionId?: string; candidate: RTCIceCandidateInit }> = []
+  private iceRestartTimer: number | null = null
+  private iceRestartAttempts = 0
+  private iceRestartInFlight = false
+  private static readonly MAX_ICE_RESTART_ATTEMPTS = 3
+  private iceCredsCache = new Map<
+    string,
+    { expiresAt: number; iceServers: RTCIceServer[]; policy: RelayPolicyInfo | null }
+  >()
+  private static readonly ICE_CREDS_TTL_MS = 10 * 60 * 1000
+  private relayImageMime: 'image/webp' | 'image/jpeg' | null = null
+  private softBweEnabled = true
+  private softBweState: SoftBweState = createSoftBweState(25, 25)
+  private lastPacketsLost = 0
+  private lastPacketsRecv = 0
+  private pendingDcRpcs = new Map<
+    string,
+    { resolve: (v: any) => void; reject: (err: Error) => void; timer: number }
+  >()
+
+  public onRemoteStream?: (stream: MediaStream) => void
+  public onRelayFrame?: (frame: RelayFramePayload) => void
+  public onStats?: (stats: LiveStreamStats) => void
+  public onControlMessage?: (msg: Record<string, any>, channelName?: string) => void
+  public onConnectionState?: (state: RTCPeerConnectionState) => void
+  public onIceRestarting?: (attempt: number, maxAttempts: number) => void
+  public onSoftBweChange?: (targetMbps: number, reason: string) => void
+  public onTransportChange?: (path: TransportPath) => void
+  public onNegotiate?: (payload: Record<string, any>) => void
+  public onChannelRpc?: (
+    reqId: string,
+    channelName: string,
+    action: string,
+    payload: Record<string, any>
+  ) => void
+  public onBinaryMediaPacket?: (pkt: {
+    streamId?: string
+    packetType: number
+    codecId: number
+    timestampMs: number
+    base64?: string
+    bytes?: Uint8Array
+  }) => void
+  public onMicAudioPacket?: (pkt: { base64: string; sampleRate: number }) => void
+  public onConnectStage?: (stage: 'signaling' | 'ice_stun' | 'negotiating' | 'first_frame' | 'connected') => void
+
+  constructor(signaling: SignalingClient) {
+    this.signaling = signaling
+  }
+
+  getTransportPath(): TransportPath {
+    return this.transportPath
+  }
+
+  setNegotiatedAbilities(abilities: Record<string, boolean>) {
+    this.negotiatedAbilities = { ...abilities }
+  }
+
+  setPreferredStunServers(urls: string[]) {
+    if (Array.isArray(urls)) {
+      this.preferredStunUrls = urls.filter((u) => typeof u === 'string' && u.startsWith('stun:'))
+    }
+  }
+
+  setCustomRelayServers(servers: RTCIceServer[], preferFirst = true) {
+    this.customRelayServers = Array.isArray(servers) ? servers.filter((s) => Boolean(s?.urls)) : []
+    this.preferCustomRelayFirst = preferFirst !== false
+  }
+
+  setFallbackIceEndpoint(httpBase: string, token?: string, accountToken?: string) {
+    const clean = String(httpBase || '').trim().replace(/\/+$/, '')
+    if (!clean) {
+      this.fallbackIceEndpoint = null
+      return
+    }
+    this.fallbackIceEndpoint = {
+      httpBase: clean,
+      token: String(token || '').trim() || undefined,
+      accountToken: String(accountToken || '').trim() || undefined,
+    }
+  }
+
+  setSoftBweConfig(opts: { enabled: boolean; maxMbps?: number }) {
+    this.softBweEnabled = Boolean(opts.enabled)
+    const cap = Math.max(1.5, Math.min(50, Number(opts.maxMbps) || this.softBweState.maxMbps || 25))
+    if (!this.softBweEnabled) {
+      this.softBweState = createSoftBweState(cap, cap)
+      return
+    }
+    this.softBweState = createSoftBweState(cap, Math.min(this.softBweState.currentMbps || cap, cap))
+  }
+
+  async prefetchIceCredentials(force = false): Promise<void> {
+    const primaryBase = this.signaling.getHttpBaseUrl()
+    if (primaryBase) {
+      const primary = await this.fetchIceServersFrom(
+        primaryBase,
+        this.signaling.getAuthToken(),
+        this.signaling.getAccountToken(),
+        force
+      )
+      if (primary.policy) this.activeRelayPolicy = primary.policy
+    }
+    if (this.fallbackIceEndpoint) {
+      await this.fetchIceServersFrom(
+        this.fallbackIceEndpoint.httpBase,
+        this.fallbackIceEndpoint.token || this.signaling.getAuthToken(),
+        this.fallbackIceEndpoint.accountToken || this.signaling.getAccountToken(),
+        force
+      )
+    }
+  }
+
+  private async fetchIceServersFrom(
+    httpBase: string,
+    token?: string,
+    accountToken?: string,
+    forceRefresh = false
+  ): Promise<{ iceServers: RTCIceServer[]; policy: RelayPolicyInfo | null }> {
+    const cacheKey = `${httpBase}|${accountToken || ''}`
+    if (!forceRefresh) {
+      const cached = this.iceCredsCache.get(cacheKey)
+      if (cached && cached.expiresAt > Date.now()) {
+        return { iceServers: cached.iceServers, policy: cached.policy }
+      }
+    }
+    try {
+      const headers: Record<string, string> = {}
+      if (token) headers.Authorization = `Bearer ${token}`
+      if (accountToken) headers['X-Account-Token'] = accountToken
+      const res = await fetch(`${httpBase}/api/v1/ice/credentials`, {
+        headers,
+        signal: AbortSignal.timeout(2500),
+      })
+      if (!res.ok) return { iceServers: [], policy: null }
+      const data = await res.json().catch(() => null)
+      const iceServers = Array.isArray(data?.iceServers) ? (data.iceServers as RTCIceServer[]) : []
+      const policy: RelayPolicyInfo | null = data
+        ? {
+            relayBitrateCapKbps: Number(data.relayBitrateCapKbps || 4000),
+            relayPreferHevc: data.relayPreferHevc !== false,
+            relayNodes: Array.isArray(data.relayNodes) ? data.relayNodes : [],
+          }
+        : null
+      if (iceServers.length > 0 || policy) {
+        this.iceCredsCache.set(cacheKey, {
+          expiresAt: Date.now() + WebRTCSessionManager.ICE_CREDS_TTL_MS,
+          iceServers,
+          policy,
+        })
+      }
+      return { iceServers, policy }
+    } catch {
+      return { iceServers: [], policy: null }
+    }
+  }
+
+  private static containsTurnServer(servers: RTCIceServer[]): boolean {
+    return servers.some((s) => {
+      const urls = Array.isArray(s?.urls) ? s.urls : [s?.urls]
+      return urls.some((u) => typeof u === 'string' && /^turns?:/i.test(u))
+    })
+  }
+
+  private async resolveRtcConfig(
+    lanOnly: boolean,
+    allowTurnRelay = false,
+    forceTurnRelay = false
+  ): Promise<{ config: RTCConfiguration; hasTurn: boolean }> {
+    if (lanOnly && !forceTurnRelay) {
+      return { config: getRtcConfig(true), hasTurn: false }
+    }
+    const baseStun: RTCIceServer[] =
+      this.preferredStunUrls.length > 0
+        ? this.preferredStunUrls.map((urls) => ({ urls }))
+        : PUBLIC_STUN_SERVERS
+    if (!allowTurnRelay && !forceTurnRelay) {
+      return { config: getRtcConfig(false, [], baseStun), hasTurn: false }
+    }
+
+    const primary = await this.fetchIceServersFrom(
+      this.signaling.getHttpBaseUrl(),
+      this.signaling.getAuthToken(),
+      this.signaling.getAccountToken()
+    )
+    let extra = primary.iceServers
+    if (primary.policy) this.activeRelayPolicy = primary.policy
+    if (!WebRTCSessionManager.containsTurnServer(extra) && this.fallbackIceEndpoint) {
+      const fallback = await this.fetchIceServersFrom(
+        this.fallbackIceEndpoint.httpBase,
+        this.fallbackIceEndpoint.token || this.signaling.getAuthToken(),
+        this.fallbackIceEndpoint.accountToken || this.signaling.getAccountToken()
+      )
+      if (fallback.iceServers.length > 0) {
+        extra = fallback.iceServers
+        if (fallback.policy) this.activeRelayPolicy = fallback.policy
+      }
+    }
+
+    const mergedExtra = this.preferCustomRelayFirst
+      ? [...this.customRelayServers, ...extra]
+      : [...extra, ...this.customRelayServers]
+
+    const hasTurn = WebRTCSessionManager.containsTurnServer(mergedExtra)
+    const config = getRtcConfig(false, mergedExtra, baseStun)
+    if (forceTurnRelay && hasTurn) {
+      config.iceTransportPolicy = 'relay'
+    }
+    return { config, hasTurn }
+  }
+
+  private applyCodecPreferences(pc: RTCPeerConnection, allowH265: boolean) {
+    try {
+      const caps = RTCRtpReceiver.getCapabilities?.('video')
+      if (!caps?.codecs) return
+      const preferredOrder = allowH265
+        ? ['video/H265', 'video/HEVC', 'video/H264', 'video/VP9', 'video/AV1', 'video/VP8']
+        : ['video/H264', 'video/VP9', 'video/AV1', 'video/VP8']
+      const sorted = [...caps.codecs].sort((a, b) => {
+        const ia = preferredOrder.findIndex((m) => m.toLowerCase() === a.mimeType.toLowerCase())
+        const ib = preferredOrder.findIndex((m) => m.toLowerCase() === b.mimeType.toLowerCase())
+        const va = ia === -1 ? 99 : ia
+        const vb = ib === -1 ? 99 : ib
+        return va - vb
+      })
+      pc.getTransceivers().forEach((tr) => {
+        if (tr.receiver?.track?.kind === 'video' && typeof tr.setCodecPreferences === 'function') {
+          tr.setCodecPreferences(sorted)
+        }
+      })
+    } catch {
+      // ignore if browser runtime rejects codec preference override
+    }
+  }
+
+  async startAsController(
+    sessionId: string,
+    remoteClientId: string,
+    options: { highSpeedTransit?: boolean; allowH265?: boolean; localAbilityMap?: Record<string, any> } = {}
+  ) {
+    this.cleanup()
+    this.role = 'controller'
+    this.sessionId = sessionId
+    this.remoteClientId = remoteClientId
+
+    // Emit initial NegotiateInfo over signaling immediately
+    if (options.localAbilityMap) {
+      this.signaling.send({
+        type: 'negotiate:info',
+        toClientId: remoteClientId,
+        sessionId,
+        abilityMap: options.localAbilityMap,
+      })
+    }
+
+    let forceTurnRelay = false
+    let rtcCfg: RTCConfiguration
+    this.onConnectStage?.('ice_stun')
+
+    if (options.highSpeedTransit) {
+      const resolved = await this.resolveRtcConfig(false, true, true)
+      if (!resolved.hasTurn) {
+        this.switchToRelay('controller')
+        return
+      }
+      forceTurnRelay = true
+      rtcCfg = resolved.config
+    } else {
+      const lanOnlyDefault = isLanUrl(this.signaling.getUrl())
+      const resolved = await this.resolveRtcConfig(lanOnlyDefault, false, false)
+      rtcCfg = resolved.config
+    }
+
+    const lanOnly = forceTurnRelay ? false : isLanUrl(this.signaling.getUrl())
+    this.forceTurnRelay = forceTurnRelay
+    const pc = new RTCPeerConnection(rtcCfg)
+    this.pc = pc
+    this.transportPath = forceTurnRelay ? 'relay-turn' : lanOnly ? 'p2p-lan' : 'p2p-ice'
+    this.onTransportChange?.(this.transportPath)
+
+    pc.addTransceiver('video', { direction: 'recvonly' })
+    pc.addTransceiver('audio', { direction: 'recvonly' })
+    const allowHevc =
+      options.allowH265 !== false ||
+      (forceTurnRelay && this.activeRelayPolicy?.relayPreferHevc !== false)
+    this.applyCodecPreferences(pc, allowHevc)
+
+    // Create all 5 canonical DataChannels (1:1 libstreamer.dylib parity + unreliable mouse channel)
+    this.bindDataChannel(pc.createDataChannel(STREAMER_CHANNELS.STREAMER, { ordered: true }))
+    this.bindDataChannel(pc.createDataChannel(STREAMER_CHANNELS.CONTROL, { ordered: true }))
+    this.bindDataChannel(
+      pc.createDataChannel(STREAMER_CHANNELS.MOUSE_MOVE, { ordered: false, maxRetransmits: 0 })
+    )
+    this.bindDataChannel(pc.createDataChannel(STREAMER_CHANNELS.TEXT, { ordered: true }))
+    this.bindDataChannel(pc.createDataChannel(STREAMER_CHANNELS.BINARY, { ordered: true }))
+
+    pc.ontrack = (ev) => {
+      if (ev.streams[0] && this.transportPath !== 'relay-tcp') {
+        this.onConnectStage?.('first_frame')
+        this.onRemoteStream?.(ev.streams[0])
+      }
+    }
+
+    pc.onicecandidate = (ev) => {
+      if (ev.candidate && this.remoteClientId) {
+        const init = ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate
+        if (!isAllowedIceCandidate(init, lanOnly)) return
+        this.signaling.send({
+          type: 'webrtc:ice',
+          toClientId: this.remoteClientId,
+          sessionId: this.sessionId,
+          candidate: init,
+        })
+      }
+    }
+
+    // If TURN relay fails within 6.5s, degrade to WS TCP; in pure P2P mode, keep pure P2P and surface failure UI
+    this.relayFallbackTimer = window.setTimeout(
+      () => {
+        if (
+          this.pc === pc &&
+          pc.connectionState !== 'connected' &&
+          this.transportPath !== 'relay-tcp'
+        ) {
+          if (forceTurnRelay) {
+            this.switchToRelay('controller')
+          } else {
+            this.onConnectionState?.('failed')
+          }
+        }
+      },
+      forceTurnRelay ? 6500 : 7000
+    )
+
+    const clearIceRestartDebounce = () => {
+      if (this.iceRestartTimer !== null) {
+        window.clearTimeout(this.iceRestartTimer)
+        this.iceRestartTimer = null
+      }
+    }
+
+    pc.oniceconnectionstatechange = () => {
+      if (this.pc !== pc) return
+      if (pc.iceConnectionState === 'checking') {
+        this.onConnectStage?.('negotiating')
+      } else if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+        clearIceRestartDebounce()
+        this.iceRestartAttempts = 0
+        this.iceRestartInFlight = false
+        this.onConnectStage?.('first_frame')
+      } else if (pc.iceConnectionState === 'disconnected' && this.transportPath !== 'relay-tcp') {
+        if (this.iceRestartTimer === null && this.iceRestartAttempts < WebRTCSessionManager.MAX_ICE_RESTART_ATTEMPTS) {
+          this.iceRestartTimer = window.setTimeout(() => {
+            this.iceRestartTimer = null
+            if (
+              this.pc === pc &&
+              (pc.iceConnectionState === 'disconnected' || pc.connectionState === 'disconnected')
+            ) {
+              void this.triggerIceRestart(pc, lanOnly, forceTurnRelay)
+            }
+          }, 2000)
+        }
+      } else if (pc.iceConnectionState === 'failed' && this.transportPath !== 'relay-tcp') {
+        clearIceRestartDebounce()
+        if (this.iceRestartAttempts < WebRTCSessionManager.MAX_ICE_RESTART_ATTEMPTS) {
+          void this.triggerIceRestart(pc, lanOnly, forceTurnRelay)
+        } else {
+          this.onConnectionState?.('failed')
+        }
+      }
+    }
+
+    pc.onconnectionstatechange = () => {
+      if (this.pc !== pc) return
+      if (pc.connectionState === 'connected') {
+        clearIceRestartDebounce()
+        this.iceRestartAttempts = 0
+        this.iceRestartInFlight = false
+        this.onConnectStage?.('first_frame')
+        if (this.relayFallbackTimer !== null) {
+          window.clearTimeout(this.relayFallbackTimer)
+          this.relayFallbackTimer = null
+        }
+        this.startStatsPolling(pc)
+        this.onConnectionState?.('connected')
+        return
+      }
+      if (
+        pc.connectionState === 'disconnected' &&
+        this.transportPath !== 'relay-tcp' &&
+        this.iceRestartAttempts < WebRTCSessionManager.MAX_ICE_RESTART_ATTEMPTS
+      ) {
+        if (this.iceRestartTimer === null) {
+          this.iceRestartTimer = window.setTimeout(() => {
+            this.iceRestartTimer = null
+            if (
+              this.pc === pc &&
+              (pc.iceConnectionState === 'disconnected' || pc.connectionState === 'disconnected')
+            ) {
+              void this.triggerIceRestart(pc, lanOnly, forceTurnRelay)
+            }
+          }, 2000)
+        }
+        this.onConnectionState?.('disconnected')
+        return
+      }
+      if (
+        pc.connectionState === 'failed' &&
+        this.transportPath !== 'relay-tcp' &&
+        this.iceRestartAttempts < WebRTCSessionManager.MAX_ICE_RESTART_ATTEMPTS
+      ) {
+        clearIceRestartDebounce()
+        void this.triggerIceRestart(pc, lanOnly, forceTurnRelay)
+        return
+      }
+      this.onConnectionState?.(pc.connectionState)
+    }
+
+    this.onConnectStage?.('negotiating')
+    const offer = await pc.createOffer()
+    await pc.setLocalDescription(offer)
+    const relayCap = this.activeRelayPolicy?.relayBitrateCapKbps || 4000
+    const sdpBounds = forceTurnRelay
+      ? { start: Math.min(2500, relayCap), min: Math.min(400, relayCap), max: relayCap }
+      : { start: 18000, min: 8000, max: 50000 }
+    this.signaling.send({
+      type: 'webrtc:offer',
+      toClientId: remoteClientId,
+      sessionId,
+      forceTurnRelay,
+      sdp: {
+        type: offer.type,
+        sdp: boostVideoSdpBitrate(
+          scrubSdpCandidates(offer.sdp, lanOnly),
+          sdpBounds.start,
+          sdpBounds.min,
+          sdpBounds.max
+        ),
+      },
+    })
+  }
+
+  private async triggerIceRestart(pc: RTCPeerConnection, lanOnly: boolean, forceTurnRelay: boolean) {
+    if (this.pc !== pc || this.role !== 'controller' || !this.remoteClientId || !this.sessionId) return
+    if (this.iceRestartInFlight) return
+    if (this.iceRestartAttempts >= WebRTCSessionManager.MAX_ICE_RESTART_ATTEMPTS) {
+      this.onConnectionState?.('failed')
+      return
+    }
+    this.iceRestartInFlight = true
+    this.iceRestartAttempts += 1
+    this.onIceRestarting?.(this.iceRestartAttempts, WebRTCSessionManager.MAX_ICE_RESTART_ATTEMPTS)
+    try {
+      pc.restartIce?.()
+      const offer = await pc.createOffer({ iceRestart: true })
+      if (this.pc !== pc) return
+      await pc.setLocalDescription(offer)
+      const relayCap = this.activeRelayPolicy?.relayBitrateCapKbps || 4000
+      const sdpBounds = forceTurnRelay
+        ? { start: Math.min(2500, relayCap), min: Math.min(400, relayCap), max: relayCap }
+        : { start: 18000, min: 8000, max: 50000 }
+      this.signaling.send({
+        type: 'webrtc:offer',
+        toClientId: this.remoteClientId,
+        sessionId: this.sessionId,
+        forceTurnRelay,
+        iceRestart: true,
+        sdp: {
+          type: offer.type,
+          sdp: boostVideoSdpBitrate(
+            scrubSdpCandidates(offer.sdp, lanOnly),
+            sdpBounds.start,
+            sdpBounds.min,
+            sdpBounds.max
+          ),
+        },
+      })
+    } catch {
+      if (this.iceRestartAttempts >= WebRTCSessionManager.MAX_ICE_RESTART_ATTEMPTS) {
+        this.onConnectionState?.('failed')
+      }
+    } finally {
+      this.iceRestartInFlight = false
+    }
+  }
+
+  private buildDesktopMandatoryConstraints(
+    src: { sourceId: string; width?: number; height?: number; pixelWidth?: number; pixelHeight?: number },
+    maxFps: number,
+    maxEdge = 3840
+  ) {
+    const rawW = src.pixelWidth || src.width || window.screen?.width || 1920
+    const rawH = src.pixelHeight || src.height || window.screen?.height || 1080
+    const scale = rawW > maxEdge ? maxEdge / rawW : 1
+    const capW = Math.max(640, Math.round(rawW * scale))
+    const capH = Math.max(360, Math.round(rawH * scale))
+    return {
+      chromeMediaSource: 'desktop',
+      chromeMediaSourceId: src.sourceId,
+      maxWidth: capW,
+      maxHeight: capH,
+      maxFrameRate: maxFps,
+    }
+  }
+
+  private async acquireElectronFullScreenStream(maxFps = 60, maxEdge = 3840): Promise<MediaStream | null> {
+    if (!window.easyRemoteNative?.isElectron) return null
+    const src = await window.easyRemoteNative.getCaptureSourceId()
+    if (!src.ok || !src.sourceId) return null
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        mandatory: this.buildDesktopMandatoryConstraints(
+          {
+            sourceId: src.sourceId,
+            width: src.width,
+            height: src.height,
+            pixelWidth: src.pixelWidth,
+            pixelHeight: src.pixelHeight,
+          },
+          maxFps,
+          maxEdge
+        ),
+      } as any,
+    })
+    stream.getVideoTracks().forEach((t) => {
+      if ('contentHint' in t) t.contentHint = 'detail'
+    })
+    return stream
+  }
+
+  async preacquireDisplayStream(): Promise<MediaStream> {
+    if (this.pendingHostStream) {
+      this.pendingHostStream.getTracks().forEach((t) => t.stop())
+      this.pendingHostStream = null
+    }
+    if (window.easyRemoteNative?.isElectron) {
+      const electronStream = await this.acquireElectronFullScreenStream(60)
+      if (electronStream) {
+        this.pendingHostStream = electronStream
+        return electronStream
+      }
+    }
+    const stream = await navigator.mediaDevices.getDisplayMedia({
+      video: {
+        frameRate: { ideal: 60, max: 144 },
+        width: { ideal: window.screen?.width || 2560 },
+        height: { ideal: window.screen?.height || 1440 },
+      },
+      audio: false,
+    })
+    stream.getVideoTracks().forEach((t) => {
+      if ('contentHint' in t) t.contentHint = 'detail'
+    })
+    this.pendingHostStream = stream
+    return stream
+  }
+
+  async handleOfferAsHost(
+    sessionId: string,
+    fromClientId: string,
+    sdp: RTCSessionDescriptionInit,
+    options: { forceTurnRelay?: boolean; iceRestart?: boolean } = {}
+  ) {
+    if (
+      options.iceRestart &&
+      this.pc &&
+      this.sessionId === sessionId &&
+      this.remoteClientId === fromClientId &&
+      this.pc.signalingState !== 'closed'
+    ) {
+      const lanOnly = this.forceTurnRelay ? false : isLanUrl(this.signaling.getUrl())
+      const relayCapKbps = this.activeRelayPolicy?.relayBitrateCapKbps || 4000
+      const sdpBounds = this.forceTurnRelay
+        ? { start: Math.min(2500, relayCapKbps), min: Math.min(400, relayCapKbps), max: relayCapKbps }
+        : { start: 18000, min: 8000, max: 50000 }
+      const cleanOffer: RTCSessionDescriptionInit = {
+        type: sdp.type,
+        sdp: boostVideoSdpBitrate(
+          scrubSdpCandidates(sdp.sdp, lanOnly),
+          sdpBounds.start,
+          sdpBounds.min,
+          sdpBounds.max
+        ),
+      }
+      await this.pc.setRemoteDescription(new RTCSessionDescription(cleanOffer))
+      await this.flushPendingRemoteIce(this.pc, lanOnly)
+      const answer = await this.pc.createAnswer()
+      await this.pc.setLocalDescription(answer)
+      this.signaling.send({
+        type: 'webrtc:answer',
+        toClientId: fromClientId,
+        sessionId,
+        sdp: {
+          type: answer.type,
+          sdp: boostVideoSdpBitrate(
+            scrubSdpCandidates(answer.sdp, lanOnly),
+            sdpBounds.start,
+            sdpBounds.min,
+            sdpBounds.max
+          ),
+        },
+      })
+      return
+    }
+
+    let stream: MediaStream | null = this.pendingHostStream
+    this.pendingHostStream = null
+    // Preserve active host MediaStream when renegotiating transport path mid-session
+    if (!stream && this.localStream?.active && this.remoteClientId === fromClientId) {
+      stream = this.localStream
+      this.localStream = null
+    }
+
+    const savedRemoteIce = this.pendingRemoteIce.filter(
+      (item) => !item.sessionId || item.sessionId === sessionId
+    )
+    this.cleanup()
+    this.pendingRemoteIce = savedRemoteIce
+    this.role = 'host'
+    this.sessionId = sessionId
+    this.remoteClientId = fromClientId
+
+    if (!stream && window.easyRemoteNative?.isElectron) {
+      const src = await window.easyRemoteNative.getCaptureSourceId()
+      if (src.ok && src.sourceId) {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: {
+            mandatory: this.buildDesktopMandatoryConstraints(
+              {
+                sourceId: src.sourceId,
+                width: src.width,
+                height: src.height,
+                pixelWidth: src.pixelWidth,
+                pixelHeight: src.pixelHeight,
+              },
+              60
+            ),
+          } as any,
+        })
+      }
+    }
+
+    if (!stream) {
+      throw new Error('被控端未授予屏幕录制权限且未通过弹窗确认共享')
+    }
+    this.localStream = stream
+
+    const forceTurnRelay = Boolean(options.forceTurnRelay)
+    const lanOnly = forceTurnRelay ? false : isLanUrl(this.signaling.getUrl())
+    const resolved = await this.resolveRtcConfig(lanOnly, forceTurnRelay, forceTurnRelay)
+    this.forceTurnRelay = forceTurnRelay && resolved.hasTurn
+    const pc = new RTCPeerConnection(resolved.config)
+    this.pc = pc
+    this.transportPath = this.forceTurnRelay ? 'relay-turn' : lanOnly ? 'p2p-lan' : 'p2p-ice'
+    this.onTransportChange?.(this.transportPath)
+
+    const relayCapKbps = this.activeRelayPolicy?.relayBitrateCapKbps || 4000
+    const sdpBounds = this.forceTurnRelay
+      ? { start: Math.min(2500, relayCapKbps), min: Math.min(400, relayCapKbps), max: relayCapKbps }
+      : { start: 18000, min: 8000, max: 50000 }
+    stream.getTracks().forEach((track) => {
+      if (track.kind === 'video' && 'contentHint' in track) {
+        track.contentHint = 'detail'
+      }
+      const sender = pc.addTrack(track, stream!)
+      if (track.kind === 'video') {
+        const params = sender.getParameters()
+        if (!params.encodings || params.encodings.length === 0) params.encodings = [{}]
+        params.encodings[0].maxBitrate = this.forceTurnRelay ? relayCapKbps * 1000 : 16_000_000
+        params.encodings[0].maxFramerate = 60
+        ;(params.encodings[0] as any).scaleResolutionDownBy = 1
+        ;(params.encodings[0] as any).priority = 'high'
+        ;(params.encodings[0] as any).networkPriority = 'high'
+        ;(params as any).degradationPreference = 'maintain-resolution'
+        sender.setParameters(params).catch(() => {
+          delete (params as any).degradationPreference
+          delete (params.encodings[0] as any).priority
+          delete (params.encodings[0] as any).networkPriority
+          sender.setParameters(params).catch(() => {})
+        })
+      }
+      track.onended = () => {
+        this.signaling.send({
+          type: 'session:close',
+          toClientId: fromClientId,
+          sessionId,
+        })
+        this.cleanup()
+      }
+    })
+
+    pc.ondatachannel = (ev) => {
+      this.bindDataChannel(ev.channel)
+    }
+
+    pc.onicecandidate = (ev) => {
+      if (ev.candidate) {
+        const init = ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate
+        if (!isAllowedIceCandidate(init, lanOnly)) return
+        this.signaling.send({
+          type: 'webrtc:ice',
+          toClientId: fromClientId,
+          sessionId,
+          candidate: init,
+        })
+      }
+    }
+
+    const cleanOffer: RTCSessionDescriptionInit = {
+      type: sdp.type,
+      sdp: boostVideoSdpBitrate(
+        scrubSdpCandidates(sdp.sdp, lanOnly),
+        sdpBounds.start,
+        sdpBounds.min,
+        sdpBounds.max
+      ),
+    }
+    await pc.setRemoteDescription(new RTCSessionDescription(cleanOffer))
+    await this.flushPendingRemoteIce(pc, lanOnly)
+    const answer = await pc.createAnswer()
+    await pc.setLocalDescription(answer)
+    this.signaling.send({
+      type: 'webrtc:answer',
+      toClientId: fromClientId,
+      sessionId,
+      sdp: {
+        type: answer.type,
+        sdp: boostVideoSdpBitrate(
+          scrubSdpCandidates(answer.sdp, lanOnly),
+          sdpBounds.start,
+          sdpBounds.min,
+          sdpBounds.max
+        ),
+      },
+    })
+  }
+
+  /**
+   * High-Speed Relay TCP WebSocket Mode (zero UDP sockets):
+   * captures host MediaStream into JPEG/WebP frames over WebSocket signaling relay,
+   * avoiding TUN proxy disruption or strict NAT blockage.
+   */
+  switchToRelay(side: 'controller' | 'host' = this.role || 'controller') {
+    if (this.relayFallbackTimer !== null) {
+      window.clearTimeout(this.relayFallbackTimer)
+      this.relayFallbackTimer = null
+    }
+    this.transportPath = 'relay-tcp'
+    this.onTransportChange?.('relay-tcp')
+
+    if (this.pc) {
+      try {
+        this.pc.close()
+      } catch {
+        // ignore
+      }
+      this.pc = null
+    }
+    this.channels.clear()
+
+    if (side === 'controller' && this.remoteClientId && this.sessionId) {
+      this.sendChannel(STREAMER_CHANNELS.STREAMER, {
+        type: 'transport:switch_relay',
+        sessionId: this.sessionId,
+      })
+      this.startRelayStatsPolling()
+    } else if (side === 'host') {
+      this.startRelayHostCapture()
+    }
+  }
+
+  private async startRelayHostCapture() {
+    this.stopRelayHostCapture()
+    if (!this.localStream && window.easyRemoteNative?.isElectron) {
+      const src = await window.easyRemoteNative.getCaptureSourceId()
+      if (src.ok && src.sourceId) {
+        this.localStream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: {
+            mandatory: this.buildDesktopMandatoryConstraints(
+              { sourceId: src.sourceId, width: src.width, height: src.height },
+              30
+            ),
+          } as any,
+        })
+      }
+    }
+    if (!this.localStream || !this.remoteClientId) return
+
+    const video = document.createElement('video')
+    video.muted = true
+    video.playsInline = true
+    video.srcObject = this.localStream
+    await video.play().catch(() => {})
+    this.relayVideoEl = video
+    this.relayCanvasEl = document.createElement('canvas')
+
+    const intervalMs = Math.max(40, Math.round(1000 / this.relayFps))
+    this.relayCaptureTimer = window.setInterval(() => {
+      if (!this.relayVideoEl || !this.relayCanvasEl || !this.remoteClientId) return
+      const vw = this.relayVideoEl.videoWidth || 1280
+      const vh = this.relayVideoEl.videoHeight || 720
+      const scale = Math.min(1, this.relayMaxWidth / vw)
+      const tw = Math.max(320, Math.round(vw * scale))
+      const th = Math.max(180, Math.round(vh * scale))
+      if (this.relayCanvasEl.width !== tw || this.relayCanvasEl.height !== th) {
+        this.relayCanvasEl.width = tw
+        this.relayCanvasEl.height = th
+      }
+      const ctx = this.relayCanvasEl.getContext('2d')
+      if (!ctx) return
+      ctx.drawImage(this.relayVideoEl, 0, 0, tw, th)
+      if (!this.relayImageMime) {
+        const probe = this.relayCanvasEl.toDataURL('image/webp', this.relayQuality)
+        this.relayImageMime = probe.startsWith('data:image/webp') ? 'image/webp' : 'image/jpeg'
+      }
+      const dataUrl = this.relayCanvasEl.toDataURL(this.relayImageMime, this.relayQuality)
+      this.relaySeq += 1
+      this.signaling.send({
+        type: 'relay:frame',
+        toClientId: this.remoteClientId,
+        sessionId: this.sessionId,
+        dataUrl,
+        width: tw,
+        height: th,
+        ts: Date.now(),
+        seq: this.relaySeq,
+      })
+    }, intervalMs)
+  }
+
+  private stopRelayHostCapture() {
+    if (this.relayCaptureTimer !== null) {
+      window.clearInterval(this.relayCaptureTimer)
+      this.relayCaptureTimer = null
+    }
+    if (this.relayVideoEl) {
+      this.relayVideoEl.srcObject = null
+      this.relayVideoEl = null
+    }
+    this.relayCanvasEl = null
+  }
+
+  handleIncomingRelayFrame(frame: RelayFramePayload) {
+    this.relayBytesAccum += frame.dataUrl?.length || 0
+    this.relayFramesAccum += 1
+    if (this.transportPath !== 'relay-tcp') {
+      this.transportPath = 'relay-tcp'
+      this.onTransportChange?.('relay-tcp')
+      this.startRelayStatsPolling()
+    }
+    this.onRelayFrame?.(frame)
+  }
+
+  private startRelayStatsPolling() {
+    if (this.statsTimer !== null) window.clearInterval(this.statsTimer)
+    this.relayBytesAccum = 0
+    this.relayFramesAccum = 0
+    this.relayLastStatsTs = Date.now()
+    this.statsTimer = window.setInterval(() => {
+      const now = Date.now()
+      const dt = Math.max(0.2, (now - this.relayLastStatsTs) / 1000)
+      const bitrateMbps = Number(((this.relayBytesAccum * 8) / dt / 1_000_000).toFixed(2))
+      const fps = Math.round(this.relayFramesAccum / dt)
+      this.relayBytesAccum = 0
+      this.relayFramesAccum = 0
+      this.relayLastStatsTs = now
+      this.onStats?.({
+        fps: fps || this.relayFps,
+        bitrateMbps,
+        rttMs: this.signaling.rttMs || 12,
+        jitterMs: 2,
+        resolution: `${this.relayMaxWidth}px 中转流`,
+        codec: 'JPEG/WebSocket TCP',
+        packetsLost: 0,
+        routeLabel: '高速中转 TCP 隧道 (零UDP)',
+        transportPath: 'relay-tcp',
+        activeChannels: Object.values(STREAMER_CHANNELS),
+        negotiatedAbilities: this.negotiatedAbilities,
+      })
+    }, 1000)
+  }
+
+  async startLocalLoopback(): Promise<MediaStream> {
+    this.cleanup()
+    this.transportPath = 'loopback'
+    let stream: MediaStream | null = null
+    if (window.easyRemoteNative?.isElectron) {
+      stream = await this.acquireElectronFullScreenStream(30, 1920)
+    }
+    if (!stream) {
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: { ideal: 30, max: 60 }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+        audio: false,
+      })
+    }
+    this.localStream = stream
+
+    const lanOnly = isLanUrl(this.signaling.getUrl())
+    const sender = new RTCPeerConnection(getRtcConfig(lanOnly))
+    const receiver = new RTCPeerConnection(getRtcConfig(lanOnly))
+    this.pc = receiver
+
+    this.bindDataChannel(receiver.createDataChannel(STREAMER_CHANNELS.CONTROL, { ordered: true }))
+    this.bindDataChannel(
+      receiver.createDataChannel(STREAMER_CHANNELS.MOUSE_MOVE, { ordered: false, maxRetransmits: 0 })
+    )
+    this.bindDataChannel(receiver.createDataChannel(STREAMER_CHANNELS.STREAMER, { ordered: true }))
+
+    sender.onicecandidate = (e) => {
+      if (e.candidate && isAllowedIceCandidate(e.candidate, lanOnly)) {
+        receiver.addIceCandidate(e.candidate).catch(() => {})
+      }
+    }
+    receiver.onicecandidate = (e) => {
+      if (e.candidate && isAllowedIceCandidate(e.candidate, lanOnly)) {
+        sender.addIceCandidate(e.candidate).catch(() => {})
+      }
+    }
+
+    const remoteStreamPromise = new Promise<MediaStream>((resolve) => {
+      receiver.ontrack = (ev) => {
+        if (ev.streams[0]) {
+          this.onConnectStage?.('first_frame')
+          this.onRemoteStream?.(ev.streams[0])
+          resolve(ev.streams[0])
+        }
+      }
+    })
+
+    stream.getTracks().forEach((t) => {
+      if (t.kind === 'video' && 'contentHint' in t) t.contentHint = 'detail'
+      const s = sender.addTrack(t, stream)
+      if (t.kind === 'video') {
+        const params = s.getParameters()
+        if (!params.encodings || params.encodings.length === 0) params.encodings = [{}]
+        params.encodings[0].maxBitrate = 10_000_000
+        params.encodings[0].maxFramerate = 30
+        ;(params as any).degradationPreference = 'maintain-resolution'
+        s.setParameters(params).catch(() => {
+          delete (params as any).degradationPreference
+          s.setParameters(params).catch(() => {})
+        })
+      }
+    })
+    this.onConnectStage?.('negotiating')
+    const offer = await sender.createOffer()
+    await sender.setLocalDescription(offer)
+    await receiver.setRemoteDescription(offer)
+    const answer = await receiver.createAnswer()
+    await receiver.setLocalDescription(answer)
+    await sender.setRemoteDescription(answer)
+
+    this.startStatsPolling(receiver)
+    return remoteStreamPromise
+  }
+
+  setHostVideoPaused(paused: boolean) {
+    this.localStream?.getVideoTracks().forEach((track) => {
+      track.enabled = !paused
+    })
+  }
+
+  configureRelayQuality(quality: VideoQuality, fps: number) {
+    const qMap: Record<VideoQuality, number> = {
+      speed: 0.45,
+      normal: 0.58,
+      auto: 0.68,
+      hd: 0.76,
+      bluray: 0.85,
+      original: 0.92,
+    }
+    this.relayQuality = qMap[quality] ?? 0.68
+    this.relayFps = Math.min(30, Math.max(10, Math.round(fps / 2)))
+    if (this.relayCaptureTimer !== null && this.role === 'host') {
+      this.startRelayHostCapture()
+    }
+  }
+
+  async applyHostStreamConstraints(opts: {
+    width?: number
+    height?: number
+    fps?: number
+    maxBitrateMbps?: number
+    followHost?: boolean
+  }) {
+    let targetWidth = opts.width
+    let targetHeight = opts.height
+    if (opts.followHost && !targetWidth && !targetHeight) {
+      const src = await window.easyRemoteNative?.getCaptureSourceId?.().catch(() => null)
+      const rawW = Number(src?.pixelWidth || src?.width || 1920)
+      const rawH = Number(src?.pixelHeight || src?.height || 1080)
+      const scaleDown = rawW > 3840 ? 3840 / rawW : 1
+      targetWidth = Math.max(320, Math.round((rawW * scaleDown) / 2) * 2)
+      targetHeight = Math.max(240, Math.round((rawH * scaleDown) / 2) * 2)
+    }
+
+    if (targetWidth) this.relayMaxWidth = Math.min(2560, targetWidth)
+    if (opts.fps) this.relayFps = Math.min(30, Math.max(10, Math.round(opts.fps / 2)))
+
+    const videoTrack = this.localStream?.getVideoTracks()[0]
+    if (videoTrack) {
+      const constraints: MediaTrackConstraints = {}
+      if (targetWidth && targetHeight) {
+        constraints.width = { ideal: targetWidth }
+        constraints.height = { ideal: targetHeight }
+      }
+      if (opts.fps) {
+        constraints.frameRate = { ideal: opts.fps, max: opts.fps }
+      }
+      if (Object.keys(constraints).length > 0) {
+        await videoTrack.applyConstraints(constraints).catch(() => {})
+      }
+    }
+
+    if (this.pc) {
+      const sender = this.pc.getSenders().find((s) => s.track?.kind === 'video')
+      if (sender) {
+        const params = sender.getParameters()
+        if (!params.encodings || params.encodings.length === 0) {
+          params.encodings = [{}]
+        }
+        if (opts.maxBitrateMbps) {
+          params.encodings[0].maxBitrate = Math.round(opts.maxBitrateMbps * 1_000_000)
+        }
+        if (opts.fps) {
+          params.encodings[0].maxFramerate = opts.fps
+        }
+        await sender.setParameters(params).catch(() => {})
+      }
+    }
+  }
+
+  private async flushPendingRemoteIce(pc: RTCPeerConnection, lanOnly: boolean) {
+    if (this.pendingRemoteIce.length === 0) return
+    const queued = this.pendingRemoteIce.splice(0, this.pendingRemoteIce.length)
+    for (const item of queued) {
+      if (item.sessionId && this.sessionId && item.sessionId !== this.sessionId) continue
+      if (!isAllowedIceCandidate(item.candidate, lanOnly)) continue
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(item.candidate))
+      } catch {
+        // ignore late/duplicate ICE
+      }
+    }
+  }
+
+  async handleAnswer(sdp: RTCSessionDescriptionInit) {
+    if (!this.pc) return
+    const lanOnly = this.forceTurnRelay ? false : isLanUrl(this.signaling.getUrl())
+    await this.pc.setRemoteDescription(
+      new RTCSessionDescription({
+        type: sdp.type,
+        sdp: boostVideoSdpBitrate(scrubSdpCandidates(sdp.sdp, lanOnly)),
+      })
+    )
+    await this.flushPendingRemoteIce(this.pc, lanOnly)
+  }
+
+  async handleIceCandidate(candidate: RTCIceCandidateInit, sessionId?: string) {
+    if (!candidate?.candidate) return
+    if (sessionId && this.sessionId && sessionId !== this.sessionId) return
+    if (!this.pc || !this.pc.remoteDescription) {
+      if (this.pendingRemoteIce.length < 128) {
+        this.pendingRemoteIce.push({ sessionId, candidate })
+      }
+      return
+    }
+    const lanOnly = this.forceTurnRelay ? false : isLanUrl(this.signaling.getUrl())
+    if (!isAllowedIceCandidate(candidate, lanOnly)) return
+    try {
+      await this.pc.addIceCandidate(new RTCIceCandidate(candidate))
+    } catch {
+      // ignore late/duplicate ICE
+    }
+  }
+
+  isChannelOpen(channelName: string): boolean {
+    const ch = this.channels.get(channelName)
+    return Boolean(ch && ch.readyState === 'open')
+  }
+
+  sendChannelDirect(channelName: string, payload: Record<string, any>): boolean {
+    const ch = this.channels.get(channelName)
+    if (!ch || ch.readyState !== 'open') return false
+    if (ch.bufferedAmount > 4_000_000) return false
+    try {
+      const serialized = JSON.stringify(payload)
+      if (serialized.length > 220_000) return false
+      ch.send(serialized)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  requestChannelRpc<T = any>(
+    channelName: string,
+    action: string,
+    payload: Record<string, any> = {},
+    timeoutMs = 15000
+  ): Promise<T> {
+    const reqId = `dc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+    return new Promise<T>((resolve, reject) => {
+      const sent = this.sendChannelDirect(channelName, {
+        type: 'dc:rpc_request',
+        reqId,
+        action,
+        payload,
+      })
+      if (!sent) {
+        reject(new Error('datachannel_unavailable_or_oversize'))
+        return
+      }
+      const timer = window.setTimeout(() => {
+        this.pendingDcRpcs.delete(reqId)
+        reject(new Error(`DataChannel RPC ${action} timeout`))
+      }, timeoutMs)
+      this.pendingDcRpcs.set(reqId, { resolve, reject, timer })
+    })
+  }
+
+  replyChannelRpc(channelName: string, reqId: string, ok: boolean, dataOrError: any) {
+    this.sendChannelDirect(channelName, {
+      type: 'dc:rpc_response',
+      reqId,
+      ok,
+      ...(ok ? { data: dataOrError } : { error: String(dataOrError || 'rpc_error') }),
+    })
+  }
+
+  async switchHostCaptureDisplay(): Promise<{
+    ok: boolean
+    width?: number
+    height?: number
+    error?: string
+  }> {
+    if (!window.easyRemoteNative?.isElectron) {
+      return { ok: false, error: 'not_electron' }
+    }
+    const src = await window.easyRemoteNative.getCaptureSourceId()
+    if (!src.ok || !src.sourceId) {
+      return { ok: false, error: src.error || 'no_capture_source' }
+    }
+    const nextStream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        mandatory: this.buildDesktopMandatoryConstraints(
+          {
+            sourceId: src.sourceId,
+            width: src.width,
+            height: src.height,
+            pixelWidth: src.pixelWidth,
+            pixelHeight: src.pixelHeight,
+          },
+          60
+        ),
+      } as any,
+    })
+    const newTrack = nextStream.getVideoTracks()[0]
+    if (!newTrack) return { ok: false, error: 'no_video_track' }
+    if ('contentHint' in newTrack) newTrack.contentHint = 'detail'
+
+    const oldStream = this.localStream
+    this.localStream = nextStream
+
+    if (this.pc) {
+      const sender = this.pc.getSenders().find((s) => s.track?.kind === 'video')
+      if (sender) {
+        await sender.replaceTrack(newTrack)
+      }
+    }
+    if (oldStream) {
+      oldStream.getTracks().forEach((t) => {
+        if (t !== newTrack) t.stop()
+      })
+    }
+    if (this.transportPath === 'relay-tcp' && this.role === 'host') {
+      this.startRelayHostCapture()
+    }
+    return { ok: true, width: src.width, height: src.height }
+  }
+
+  sendChannel(channelName: string, payload: Record<string, any>) {
+    const ch = this.channels.get(channelName)
+    if (ch && ch.readyState === 'open') {
+      try {
+        const serialized = JSON.stringify(payload)
+        if (serialized.length <= 220_000) {
+          ch.send(serialized)
+          return true
+        }
+      } catch {
+        // fall through to signaling
+      }
+    }
+    if (this.remoteClientId) {
+      this.signaling.send({
+        type: 'relay:channel',
+        toClientId: this.remoteClientId,
+        sessionId: this.sessionId,
+        channel: channelName,
+        payload,
+      })
+      return true
+    }
+    return false
+  }
+
+  sendControl(payload: Record<string, any>) {
+    const isMouseMove = payload?.type === 'mouse_move' || payload?.type === 'mouse_move_relative'
+    if (isMouseMove) {
+      const moveCh = this.channels.get(STREAMER_CHANNELS.MOUSE_MOVE)
+      if (moveCh && moveCh.readyState === 'open') {
+        if (moveCh.bufferedAmount > 65_536) {
+          return true
+        }
+        return this.sendChannel(STREAMER_CHANNELS.MOUSE_MOVE, payload)
+      }
+    }
+    return this.sendChannel(STREAMER_CHANNELS.CONTROL, payload)
+  }
+
+  sendBinaryMediaFrame(
+    packetType: number,
+    codecId: number,
+    timestampMs: number,
+    bytes: Uint8Array,
+    streamId = 'main-remote'
+  ): boolean {
+    const ch = this.channels.get(STREAMER_CHANNELS.BINARY) || this.channels.get(STREAMER_CHANNELS.STREAMER)
+    if (!ch || ch.readyState !== 'open') return false
+    // Preserve keyframes/audio; shed stale delta frames when DataChannel buffer > 2MB
+    if (ch.bufferedAmount > 2 * 1024 * 1024 && packetType === 2) {
+      return true
+    }
+    const seq = ++this.binaryMediaSeq
+    const chunks = splitWebRtcBinaryFragments(packetType, codecId, timestampMs, bytes, seq)
+    try {
+      for (const c of chunks) {
+        ch.send(c as any)
+      }
+      return true
+    } catch {
+      return false
+    }
+    void streamId
+  }
+
+  private bindDataChannel(dc: RTCDataChannel) {
+    dc.binaryType = 'arraybuffer'
+    this.channels.set(dc.label, dc)
+    dc.onmessage = (ev) => {
+      if (ev.data instanceof ArrayBuffer || ArrayBuffer.isView(ev.data)) {
+        const buf =
+          ev.data instanceof ArrayBuffer
+            ? ev.data
+            : new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength)
+        const assembled = this.binaryReassembler.push(buf)
+        if (assembled) {
+          this.onBinaryMediaPacket?.({
+            streamId: 'main-remote',
+            ...assembled,
+          })
+        }
+        return
+      }
+      try {
+        const msg = JSON.parse(String(ev.data))
+        if (msg.type === 'transport:switch_relay' && this.role === 'host') {
+          this.switchToRelay('host')
+          return
+        }
+        if (msg.type === 'negotiate:info') {
+          this.onNegotiate?.(msg)
+          return
+        }
+        if (msg.type === 'dc:rpc_request' && msg.reqId && msg.action) {
+          this.onChannelRpc?.(msg.reqId, dc.label, msg.action, msg.payload || {})
+          return
+        }
+        if (msg.type === 'dc:rpc_response' && msg.reqId) {
+          const pending = this.pendingDcRpcs.get(msg.reqId)
+          if (pending) {
+            window.clearTimeout(pending.timer)
+            this.pendingDcRpcs.delete(msg.reqId)
+            if (msg.ok) pending.resolve(msg.data)
+            else pending.reject(new Error(msg.error || 'dc_rpc_failed'))
+          }
+          return
+        }
+        if (msg.type === 'dc:media_packet') {
+          this.onBinaryMediaPacket?.(msg)
+          return
+        }
+        if (msg.type === 'dc:mic_audio' && msg.base64) {
+          this.onMicAudioPacket?.({ base64: msg.base64, sampleRate: Number(msg.sampleRate || 16000) })
+          return
+        }
+        this.onControlMessage?.(msg, dc.label)
+      } catch {
+        // ignore invalid payload
+      }
+    }
+  }
+
+  private startStatsPolling(pc: RTCPeerConnection) {
+    if (this.statsTimer !== null) window.clearInterval(this.statsTimer)
+    this.lastBytes = 0
+    this.lastTs = Date.now()
+    this.lastPacketsLost = 0
+    this.lastPacketsRecv = 0
+    this.statsTimer = window.setInterval(async () => {
+      if (this.transportPath === 'relay-tcp') return
+      try {
+        const report = await pc.getStats()
+        let fps = 60
+        let bitrateMbps = 0
+        let rttMs = 8
+        let jitterMs = 0
+        let resolution = '1920×1080'
+        let codec = 'H.264/VP8 WebRTC'
+        let packetsLost = 0
+        let packetsReceived = 0
+        let activeLocalId = ''
+        let activeRemoteId = ''
+        const localCandidates = new Map<string, { address: string; candidateType?: string }>()
+        const remoteCandidates = new Map<string, { address: string; candidateType?: string }>()
+
+        report.forEach((stat: any) => {
+          if (stat.type === 'local-candidate' && stat.id && stat.address) {
+            localCandidates.set(stat.id, { address: stat.address, candidateType: stat.candidateType })
+          }
+          if (stat.type === 'remote-candidate' && stat.id && stat.address) {
+            remoteCandidates.set(stat.id, { address: stat.address, candidateType: stat.candidateType })
+          }
+          if (stat.type === 'inbound-rtp' && stat.kind === 'video') {
+            if (typeof stat.framesPerSecond === 'number') fps = Math.round(stat.framesPerSecond)
+            if (typeof stat.jitter === 'number') jitterMs = Number((stat.jitter * 1000).toFixed(1))
+            if (stat.frameWidth && stat.frameHeight) {
+              resolution = `${stat.frameWidth}×${stat.frameHeight}`
+            }
+            if (typeof stat.packetsLost === 'number') packetsLost = stat.packetsLost
+            if (typeof stat.packetsReceived === 'number') packetsReceived = stat.packetsReceived
+            const now = Date.now()
+            const dt = (now - this.lastTs) / 1000
+            if (dt > 0.2 && typeof stat.bytesReceived === 'number') {
+              const diff = Math.max(0, stat.bytesReceived - this.lastBytes)
+              bitrateMbps = Number(((diff * 8) / dt / 1_000_000).toFixed(2))
+              this.lastBytes = stat.bytesReceived
+              this.lastTs = now
+            }
+          }
+          if (stat.type === 'candidate-pair' && (stat.nominated || stat.state === 'succeeded')) {
+            if (typeof stat.currentRoundTripTime === 'number') {
+              rttMs = Math.max(1, Math.round(stat.currentRoundTripTime * 1000))
+            }
+            if (stat.localCandidateId) activeLocalId = stat.localCandidateId
+            if (stat.remoteCandidateId) activeRemoteId = stat.remoteCandidateId
+          }
+          if (stat.type === 'codec' && typeof stat.mimeType === 'string' && stat.mimeType.includes('video')) {
+            codec = stat.mimeType.replace('video/', '').toUpperCase()
+          }
+        })
+
+        const hasBaseline = this.lastPacketsRecv > 0
+        const deltaLost = hasBaseline ? Math.max(0, packetsLost - this.lastPacketsLost) : 0
+        const deltaRecv = hasBaseline ? Math.max(0, packetsReceived - this.lastPacketsRecv) : 0
+        this.lastPacketsLost = packetsLost
+        this.lastPacketsRecv = packetsReceived
+        const totalDelta = deltaRecv + deltaLost
+        const deltaLossRate = totalDelta > 0 ? deltaLost / totalDelta : 0
+
+        const lCand = localCandidates.get(activeLocalId)
+        const rCand = remoteCandidates.get(activeRemoteId)
+        const isTurnPair =
+          this.transportPath === 'relay-turn' ||
+          lCand?.candidateType === 'relay' ||
+          rCand?.candidateType === 'relay'
+        const effectivePath: TransportPath = isTurnPair ? 'relay-turn' : this.transportPath
+        if (this.softBweEnabled && this.role === 'controller' && effectivePath !== 'relay-turn') {
+          const step = computeSoftBweStep(this.softBweState, { deltaLossRate, rttMs, jitterMs })
+          this.softBweState = step.state
+          if (step.changed) {
+            this.onSoftBweChange?.(step.targetMbps, step.reason)
+            this.sendChannel(STREAMER_CHANNELS.STREAMER, {
+              type: 'stream:reconfigure',
+              maxBitrateMbps: step.targetMbps,
+              bweReason: step.reason,
+            })
+          }
+        }
+        if (isTurnPair && this.role === 'host' && !this.relayCapApplied) {
+          this.relayCapApplied = true
+          const capKbps = this.activeRelayPolicy?.relayBitrateCapKbps || 4000
+          const sender = pc.getSenders().find((s) => s.track?.kind === 'video')
+          if (sender) {
+            const p = sender.getParameters()
+            if (!p.encodings || p.encodings.length === 0) p.encodings = [{}]
+            p.encodings[0].maxBitrate = capKbps * 1000
+            sender.setParameters(p).catch(() => {})
+          }
+        }
+        const routeLabel =
+          lCand?.address && rCand?.address
+            ? isTurnPair
+              ? `TURN 中继 (${lCand.address} ↔ ${rCand.address})`
+              : `${lCand.address} ↔ ${rCand.address}`
+            : isTurnPair
+              ? 'Coturn TURN 加密中继'
+              : undefined
+        const openCh = Array.from(this.channels.values())
+          .filter((c) => c.readyState === 'open')
+          .map((c) => c.label)
+
+        this.onStats?.({
+          fps,
+          bitrateMbps,
+          rttMs,
+          jitterMs,
+          resolution,
+          codec,
+          packetsLost,
+          routeLabel,
+          transportPath: effectivePath,
+          activeChannels: openCh.length > 0 ? openCh : Object.values(STREAMER_CHANNELS),
+          negotiatedAbilities: this.negotiatedAbilities,
+        })
+      } catch {
+        // ignore stats error on teardown
+      }
+    }, 1000)
+  }
+
+  async startControllerMicCapture(): Promise<void> {
+    this.stopControllerMicCapture()
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
+      video: false,
+    })
+    this.micStream = stream
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext
+    const ctx = new AudioCtx({ sampleRate: 16000 })
+    this.micAudioCtx = ctx
+    const src = ctx.createMediaStreamSource(stream)
+    const proc = ctx.createScriptProcessor(2048, 1, 1)
+    this.micProcessor = proc
+    proc.onaudioprocess = (ev) => {
+      const f32 = ev.inputBuffer.getChannelData(0)
+      const pcm = new Int16Array(f32.length)
+      for (let i = 0; i < f32.length; i++) {
+        const s = Math.max(-1, Math.min(1, f32[i]))
+        pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff
+      }
+      const bytes = new Uint8Array(pcm.buffer)
+      let bin = ''
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i])
+      const b64 = btoa(bin)
+      const payload = { type: 'dc:mic_audio', sampleRate: ctx.sampleRate || 16000, base64: b64 }
+      if (!this.sendChannelDirect(STREAMER_CHANNELS.BINARY, payload) && this.remoteClientId) {
+        this.signaling.send({
+          type: 'relay:channel',
+          toClientId: this.remoteClientId,
+          channel: STREAMER_CHANNELS.BINARY,
+          payload,
+        })
+      }
+    }
+    src.connect(proc)
+    proc.connect(ctx.destination)
+  }
+
+  stopControllerMicCapture() {
+    if (this.micProcessor) {
+      try {
+        this.micProcessor.disconnect()
+      } catch {
+        // ignore
+      }
+      this.micProcessor = null
+    }
+    if (this.micAudioCtx) {
+      this.micAudioCtx.close().catch(() => {})
+      this.micAudioCtx = null
+    }
+    if (this.micStream) {
+      this.micStream.getTracks().forEach((t) => t.stop())
+      this.micStream = null
+    }
+  }
+
+  cleanup() {
+    this.stopControllerMicCapture()
+    if (this.iceRestartTimer !== null) {
+      window.clearTimeout(this.iceRestartTimer)
+      this.iceRestartTimer = null
+    }
+    this.iceRestartAttempts = 0
+    this.iceRestartInFlight = false
+    this.lastPacketsLost = 0
+    this.lastPacketsRecv = 0
+    if (this.relayFallbackTimer !== null) {
+      window.clearTimeout(this.relayFallbackTimer)
+      this.relayFallbackTimer = null
+    }
+    this.stopRelayHostCapture()
+    if (this.statsTimer !== null) {
+      window.clearInterval(this.statsTimer)
+      this.statsTimer = null
+    }
+    for (const pending of this.pendingDcRpcs.values()) {
+      window.clearTimeout(pending.timer)
+      pending.reject(new Error('webrtc_session_closed'))
+    }
+    this.pendingDcRpcs.clear()
+    for (const ch of this.channels.values()) {
+      try {
+        ch.close()
+      } catch {
+        // ignore
+      }
+    }
+    this.channels.clear()
+    if (this.pc) {
+      this.pc.close()
+      this.pc = null
+    }
+    if (this.localStream) {
+      this.localStream.getTracks().forEach((t) => t.stop())
+      this.localStream = null
+    }
+    this.binaryReassembler.clear()
+    this.pendingRemoteIce = []
+    this.remoteClientId = null
+    this.sessionId = null
+    this.role = null
+    this.forceTurnRelay = false
+    this.relayCapApplied = false
+    this.negotiatedAbilities = {}
+  }
+}

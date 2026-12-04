@@ -1,0 +1,48 @@
+services:
+  easyremote-relay:
+    build:
+      context: ../..
+      dockerfile: deploy/aliyun-ecs/Dockerfile
+    container_name: easyremote-relay
+    restart: unless-stopped
+    ports:
+      - "9446:9446"
+    volumes:
+      - /opt/easyremote/data:/data
+    environment:
+      EASYREMOTE_PORT: "9446"
+      EASYREMOTE_HOME: "/data"
+      EASYREMOTE_SEED_DEMO: "0"
+      EASYREMOTE_AUTH_TOKEN: "${EASYREMOTE_AUTH_TOKEN:-}"
+      EASYREMOTE_TURN_URL: "${EASYREMOTE_TURN_URL:-}"
+      EASYREMOTE_TURN_SECRET: "${EASYREMOTE_TURN_SECRET:-}"
+
+  easyremote-coturn:
+    image: coturn/coturn:latest
+    container_name: easyremote-coturn
+    restart: unless-stopped
+    network_mode: host
+    command:
+      - -n
+      - --log-file=stdout
+      - --listening-port=3478
+      # Reserve TLS 5349 alongside 3478 so host Nginx :443 is untouched;
+      # enable --cert/--pkey below once TURN TLS certs are provisioned in /opt/easyremote/certs.
+      - --tls-listening-port=5349
+      # - --cert=/opt/easyremote/certs/turn.crt
+      # - --pkey=/opt/easyremote/certs/turn.key
+      - --fingerprint
+      - --lt-cred-mech
+      - --use-auth-secret
+      - --static-auth-secret=${EASYREMOTE_TURN_SECRET}
+      - --realm=${EASYREMOTE_DOMAIN:-remote.example.com}
+      - --external-ip=${EASYREMOTE_PUBLIC_IP}
+      - --min-port=49152
+      - --max-port=65535
+      - --max-bps=2500000
+      - --bps-capacity=5000000
+      - --user-quota=12
+      - --total-quota=100
+      - --no-cli
+      - --no-tlsv1
+      - --no-tlsv1_1

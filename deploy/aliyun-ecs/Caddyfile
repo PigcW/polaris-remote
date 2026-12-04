@@ -1,0 +1,6 @@
+{$EASYREMOTE_DOMAIN} {
+  encode zstd gzip
+  reverse_proxy easyremote-relay:9446 {
+    header_up X-Real-IP {remote_host}
+  }
+}

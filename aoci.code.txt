@@ -1,0 +1,200 @@
+#AOCI-CODE-VOLUME: 1
+
+===/<repository>/===
+.gitattributes[OC2T]: F:强制跨平台检出保持LF行尾，保证AOCI基线字节一致 | R:- | A:- | S:禁止启用autocrlf转换，否则会触发全仓基线漂移
+.gitignore[FC3T]: F:声明Git忽略规则，排除构建产物、依赖、原生二进制、Rust target、SQLite数据库与DMG/ZIP安装包 | R:code:package.json,code:scripts/pack-mac-app.sh,code:native/easyremote-terminal-host/Cargo.toml | A:- | S:保留!.env.example，*.sqlite*/dist-app/dmg不入库
+AGENTS.md[SC3S]: F:声明仓库级AOCI认知规范与会话维护合同 | R:code:aoci.txt | A:- | S:由aoci init托管生成，aoci:begin/end区块外不可随意覆盖
+index.html[EU3T]: F:声明Polaris双主题(浅/暗色防闪烁初始化)HTML入口、./brand/polaris-icon.png图标及DM Sans/IBM Plex Mono字体 | R:code:src/main.tsx,code:src/index.css | A:root | S:图标用./brand/相对路径适配file://；默认light主题
+package.json[FC5T]: F:声明Polaris 1.0.1项目依赖、Vite/Electron脚本、build:native原生编译链、发版签名脚本(release:*)及test:contracts三套回归测试 | R:code:electron/main.cjs,code:server/index.mjs,code:tests/protocol-contract.test.mjs,code:scripts/ship-release.mjs | A:scripts,bin | S:build:native需带-fobjc-arc并编译swiftc；test:contracts依次执行协议/更新/中继池三套测试
+tsconfig.json[FC4T]: F:配置严格模式TypeScript编译选项（ES2022、noUnusedLocals、react-jsx） | R:code:package.json,code:src/vite-env.d.ts | A:- | S:启用noUnusedLocals与noUnusedParameters，存在未用变量将阻断npm run build
+vite.config.ts[FV4T]: F:配置Vite构建与开发监听管道，启用React、Tailwind v4、相对路径base=./及忽略AOCI认知索引文件热重载 | R:code:package.json,code:src/index.css | A:- | S:必须配置base=./并watch.ignored排除aoci*.txt与.aoci/**，防dev模式误刷新断开虚拟屏
+
+===/<repository>/docs/===
+rea-evidence-report.md[SG4T]: F:归档REA静态取证UURemote.app的Evidence ID与色彩令牌基线 | R:code:src/index.css | A:- | S:严格区分REA机器取证与本地化词条直接观测，界面品牌统一替换为EasyRemote
+uu-deep-architecture-analysis.md[SG7S]: F:记录UURemote v4.46.0全部9个REA Evidence ID、六组件架构拓扑、libstreamer四通道协议及1:1重构差距矩阵 | R:code:docs/rea-evidence-report.md,code:shared/protocol.mjs | A:- | S:严格区分REA机器取证与直接二进制/plist解析，明确代理TUN安全路由约束
+versioning.md[SV4T]: F:规定Polaris三段式语义化版本号、CFBundleVersion换算公式、防降级校验与发版脚本标准流程 | R:code:package.json,code:scripts/pack-mac-app.sh,code:shared/updateManifest.cjs | A:- | S:CFBundleVersion按MAJOR*10000+MINOR*100+PATCH生成；清单强制minSupportedVersion<=latestVersion防回滚
+
+===/<repository>/electron/===
+hostAgent.cjs[IH9L]: F:Electron宿主代理：接入platformProvider规范化输入、原生采集与6字节头二进制直通媒体流转发、PTY、Chrome背压、端口扫描与TCP隧道 | R:code:electron/main.cjs,code:runtime/native/platformProvider.mjs,code:runtime/subsystems/tmuxController.mjs,code:runtime/subsystems/chromeController.mjs,code:runtime/subsystems/portScanner.mjs | A:HostAgent | S:directMediaWs禁perMessageDeflate并在拥塞时丢帧保延迟；二进制TCP隧道按>4MB暂停/<1MB恢复控流
+main.cjs[EC9L]: F:Electron主进程入口：管理主/子/独立PiP窗、动态状态托盘、render-process-gone崩溃重载守护、剪贴板监听与自动更新器 | R:code:electron/ipc/registerIpcHandlers.cjs,code:electron/hostAgent.cjs,code:electron/preload.cjs,code:electron/updater.cjs,code:shared/ipcChannels.cjs | A:createWindow,openPopOutWindow,openDesktopWindow,openPipWindow,updateTrayStatus | S:closeAction=hide拦截关闭改藏托盘；render-process-gone限60s最多自动reload 3次防死循环；openPipWindow传pip=1
+preload.cjs[IB7S]: F:通过contextBridge暴露easyRemoteNative全套117个IPC调用与16路事件订阅，含签名更新进度与托盘状态同步接口 | R:code:electron/main.cjs,code:electron/ipc/registerIpcHandlers.cjs,code:shared/ipcChannels.cjs,code:src/types/native.ts | A:easyRemoteNative | S:保持contextIsolation隔离且绝不require外部模块；全部通道字面量必须与shared/ipcChannels.cjs严格1:1一致
+updater.cjs[IV8L]: F:实现Polaris Ed25519签名清单校验、HTTP Range断点续传下载(上限500MB)、Apple公证验签、ditto原子替换与回滚重启更新器 | R:code:shared/updateManifest.cjs,code:electron/main.cjs,code:electron/ipc/registerIpcHandlers.cjs,code:package.json | A:createPolarisUpdater,verifyAppBundleCodesign,verifyDmgAndCodesign,downloadToFile,sha256File | S:必须通过Ed25519+spctl/codesign+POLARIS_TEAM_ID全部验签才允许swap替换；权限不足或换包失败降级打开DMG手动安装
+
+===/<repository>/native/macos/===
+EasyRemoteInputHelper.swift[IH8M]: F:通过macOS CGEvent执行键鼠点击(含侧键back/forward)、拖拽、滚轮、Unicode文本输入及显示器分辨率切换 | R:code:electron/hostAgent.cjs,code:runtime/native/platformProvider.mjs | A:handleCommand | S:stdin/stdout行分隔JSON且每次fflush；back/forward经CGMouseButton(3/4)与mouseEventButtonNumber注入
+easyremote_input_addon.mm[IH9L]: F:Electron进程内ARC原生插件：相对触控板拖拽、侧键3/4注入、虚拟屏创建切换与一键触发CGRequestScreenCaptureAccess/IOHIDRequestAccess | R:code:electron/hostAgent.cjs,code:electron/ipc/registerIpcHandlers.cjs,code:package.json | A:ExecuteCommand,runCommandJson | S:request_mac_permissions原生弹窗写回TCC记录；虚拟屏操作严守did!=CGMainDisplayID；侧键用kCGMouseEventButtonNumber(3/4)
+EasyRemoteMediaEngine.swift[IH9L]: F:基于ScreenCaptureKit+VideoToolbox实现5K/4K采集编码、--still-skip静止跳帧与180ms静止帧细化、静音包零开销跳过及实时重配 | R:code:electron/hostAgent.cjs,code:runtime/native/platformProvider.mjs | A:EasyRemoteMediaEngineMain,VideoToolboxEncoder,CaptureDelegate | S:首帧必放行后才按SCFrameStatus/empty dirtyRects跳帧；0.18s补高质量静止帧；码率受1.5x数据上限封顶
+
+===/<repository>/server/===
+index.mjs[EN9L]: F:信令与中继主控入口：装配authService、tunnelRelay、secondScreenHub、localActionApi与discoveryBeacon五大模块及Room状态路由 | R:code:server/modules/authService.mjs,code:server/modules/tunnelRelay.mjs,code:server/modules/secondScreenHub.mjs,code:server/modules/localActionApi.mjs,code:server/modules/discoveryBeacon.mjs,code:server/roomManager.mjs,code:shared/endpoints.mjs,code:shared/protocol.mjs | A:wss,server | S:SESSION_ACCEPT先校验tracked房间状态，已关闭或被接管的房间禁止二次激活
+roomManager.mjs[SA7S]: F:基于共享RoomStateMachine维护房间生命周期(pending/active/closed)，实现同一被控端上的新主控顶替接管与状态历史追踪 | R:code:shared/stateMachines.mjs,code:server/index.mjs | A:RoomManager | S:closeRoom锁死closed终态不覆写closeReason与closedAt，acceptRoom禁止closed->active
+secondScreenClient.html[EC6L]: F:提供UU远程风格手机无线副屏PWA：WebRTC H.264/UDP主通道、DataChannel触控、0xAC流控JPEG兜底与真全屏常亮 | R:code:server/index.mjs,code:src/context/AppContext.tsx | A:- | S:非局域网接入时注入阿里云/B站/CF/Google四路STUN；standalone下orientationchange防抖100ms且静态展示待机
+
+===/<repository>/src/===
+App.tsx[AU7L]: F:组合Obsidian深色主Shell、锁屏遮罩、多端被控明细抽屉、粘贴传输浮窗及独立多开/OS置顶PiP窗口路由 | R:code:src/context/AppContext.tsx,code:src/components/common/PasteFileProcessToast.tsx,code:src/components/tools/TerminalWorkspace.tsx,code:src/components/tools/ChromeWorkspace.tsx,code:src/components/session/RemoteSessionOverlay.tsx | A:App,ControlledStatusBanner,ClientSecurityLockOverlay,StandaloneTerminalWindow,StandaloneChromeWindow,StandaloneDesktopWindow | S:StandaloneDesktopWindow解析?pip=1透传pipMode以渲染无边框置顶PiP顶栏
+index.css[FU4S]: F:定义Obsidian Titanium v2.0 CSS令牌变量、Tailwind v4 @theme映射、Electron顶栏拖拽类(er-drag-region/er-no-drag)与滚动条 | R:code:index.html,code:src/main.tsx,code:src/components/layout/TitleBar.tsx | A:- | S:全端默认data-theme=dark；font-metric强制tabular-nums与斜杠零
+main.tsx[EU3T]: F:挂载React 19根节点并引入全局样式 | R:code:src/App.tsx,code:src/index.css | A:- | S:-
+vite-env.d.ts[FC2T]: F:引入Vite客户端类型声明以支持CSS与资源模块导入检查 | R:code:vite.config.ts | A:- | S:-
+
+===/<repository>/src/components/assist/===
+RemoteAssistView.tsx[AU6L]: F:实现Obsidian远程协助面板：支持伙伴ID框智能粘贴拆分ID与验证码、格式化协助话术一键复制及livePeers在线态收藏 | R:code:src/context/AppContext.tsx,code:src/components/common/BrandIcons.tsx | A:RemoteAssistView,parseAssistPasteText | S:parseAssistPasteText识别9位ID与4-8位验证码；主操作采用纯钛白CTA
+
+===/<repository>/src/components/common/===
+BrandIcons.tsx[CU4S]: F:提供v2.0 Dual-Screen Overlap双屏交叠主徽标、OS图标、Obsidian语义StatusPill与ToastContainer | R:code:src/context/AppContext.tsx,code:src/types/remote.ts | A:EasyRemoteLogo,StatusPill,ToastContainer | S:EasyRemoteLogo用useId()隔离SVG渐变与clipPath编号避免多实例冲突
+InteractiveGuideToast.tsx[AU4T]: F:渲染带真实快捷键键帽的首次操作微引导浮条，支持一键切回操控及按guideId持久化「不再提示」 | R:code:src/components/session/LiveVideoViewport.tsx,code:src/components/settings/ShortcutRecorder.tsx | A:InteractiveGuideToast,isGuideDismissed,markGuideDismissed | S:持久化键easyremote_dismissed_guides_v1存入localStorage，关闭「不再提示」后不再重复弹出
+PasteFileProcessToast.tsx[AU4T]: F:在右下角展示跨机剪贴板粘贴或拖拽文件的实时传输进度、速率与失败明细浮窗 | R:code:src/context/AppContext.tsx,code:src/App.tsx | A:PasteFileProcessToast | S:区分磁盘满ENOSPC与目录无写权限错误并在完成后3.5秒自动收起
+PrivacyPermissionsChecklist.tsx[AU6S]: F:展示macOS屏幕录制、辅助功能、输入监控、完全磁盘访问4项结构化权限清单及一键跳转系统设置/Finder定位 | R:code:src/context/AppContext.tsx,code:src/types/native.ts,code:src/components/devices/DeviceDetailPanel.tsx,code:src/components/settings/SettingsModal.tsx | A:PrivacyPermissionsChecklist | S:优先调用checkPrivacyPermissions刷新4项真实授权态，回退useApp既有标志位
+
+===/<repository>/src/components/devices/===
+DeviceDetailPanel.tsx[AU7L]: F:展示Obsidian设备详情、4项macOS隐私权限清单、Touch ID锁屏密码加密托管弹窗与快捷应用启动，整合多入口控制按钮 | R:code:src/context/AppContext.tsx,code:src/components/common/BrandIcons.tsx,code:src/components/common/PrivacyPermissionsChecklist.tsx,code:src/components/tools/RemoteChromeModal.tsx | A:DeviceDetailPanel | S:锁屏密码仅通过native.setDeviceUnlockPassword/hasDeviceUnlockPassword读写secrets.enc，绝不写前端明文状态
+DeviceListView.tsx[AU7L]: F:渲染264px宽Obsidian左侧设备栏，支持在线/离线折叠分组、空状态双卡引导、右键菜单、行内重命名及↑/↓/Enter键盘导航 | R:code:src/context/AppContext.tsx,code:src/components/devices/DeviceDetailPanel.tsx | A:DeviceListView | S:右键菜单按视口边界自动钳位；输入框聚焦时屏蔽列表↑/↓/Enter快捷键以免干扰输入
+
+===/<repository>/src/components/layout/===
+Sidebar.tsx[AU6L]: F:实现Obsidian可折叠侧边栏(220px/64px记忆持久化)、登录/注册双模式账号弹窗、实时副屏扫码引导与设置入口 | R:code:src/context/AppContext.tsx,code:src/components/common/BrandIcons.tsx | A:Sidebar | S:折叠态存入localStorage(easyremote_sidebar_collapsed_v1)，账号密码初值为空且提交成功后清空
+TitleBar.tsx[AU5S]: F:渲染Obsidian原生macOS顶栏：Electron下移除假红黄绿灯预留pl-[76px]并启用窗体拖拽区，展示安全锁/小窗恢复与信令RTT弹窗 | R:code:src/context/AppContext.tsx,code:src/index.css | A:TitleBar | S:仅非Electron浏览器态渲染Web标签，所有右侧交互按钮显式标注er-no-drag防止拦截点击
+
+===/<repository>/src/components/secondscreen/===
+SecondScreenView.tsx[AU7L]: F:实现Obsidian Titanium无线副屏控制台：自动跟随设备、三档缩放、2x像素预览与辅助功能/录屏权限提示 | R:code:src/context/AppContext.tsx,code:src/utils/qrCode.ts,code:server/secondScreenClient.html | A:SecondScreenView | S:二维码卡片保留#FFFFFF纯白底色静默区保证扫码识别率；accessibilityTrusted=false时显示琥珀金警告横幅
+
+===/<repository>/src/components/session/===
+FloatingControlBar.tsx[AU9L]: F:实现Obsidian悬浮工具栏与贴边半隐悬浮球，提供一键系统热键透传切换、多屏循环、Touch ID指纹解锁、防误触断开及码率/中继开关 | R:code:src/context/AppContext.tsx,code:src/components/session/RemoteSessionOverlay.tsx,code:src/utils/wallpaperCompress.ts | A:FloatingControlBar | S:收起悬浮球吸附左/右/顶边缘半隐并在hover全显；hasTopTabBar时下移至top-12避让WindowTab
+LiveVideoViewport.tsx[AU8L]: F:承载WebRTC/WebCodecs/JPEG视口：双模式缩放与rAF光标随动漫游、2px边缘吸附、侧键透传、多文件/2MB拖放确认、反向拉取抽屉及Headless虚拟屏引导 | R:code:src/context/AppContext.tsx,code:src/components/common/InteractiveGuideToast.tsx,code:src/services/inputTransformer.ts,code:src/services/nativeMediaDecoder.ts,code:src/utils/shortcutMatcher.ts | A:LiveVideoViewport | S:基于实时getBoundingClientRect归一化并经applyEdgeSnap吸附；禁止自动开启中继
+RemoteSessionOverlay.tsx[AU7L]: F:编排#050608全屏/内联小窗/OS置顶PiP与顶部多设备WindowTab切换栏，联动自定义快捷键、防误触关闭弹窗与MediaRecorder录屏 | R:code:src/context/AppContext.tsx,code:src/components/session/FloatingControlBar.tsx,code:src/components/session/LiveVideoViewport.tsx,code:src/utils/shortcutMatcher.ts | A:RemoteSessionOverlay | S:pipMode渲染er-drag-region顶栏并同步透明度/置顶与还原大窗；非全屏大窗展示多设备WindowTab栏
+
+===/<repository>/src/components/settings/===
+SettingsModal.tsx[AU7L]: F:Obsidian六分类设置中心：集成5组ShortcutRecorder(含工具栏显隐/切屏)、4项隐私权限清单、节点测速与STUN择优 | R:code:src/context/AppContext.tsx,code:src/components/settings/ShortcutRecorder.tsx,code:src/components/common/PrivacyPermissionsChecklist.tsx,code:src/services/apiClient.ts,code:shared/protocol.mjs | A:SettingsModal | S:切换或自动切回LAN时绝不传空signalingToken；仅用户清空Token框才带clearSignalingToken
+ShortcutRecorder.tsx[AU5M]: F:实现快捷键录制器与键帽芯片(ShortcutKeyChip)，实时捕获修饰键+主键、检测冲突并提供一键恢复默认 | R:code:src/components/settings/SettingsModal.tsx,code:src/components/common/InteractiveGuideToast.tsx | A:ShortcutRecorder,ShortcutKeyChip,formatShortcutChips | S:单字符键要求至少带一个修饰键，输出格式与shortcutMatcher.matchesShortcut兼容
+
+===/<repository>/src/components/tools/===
+FileTransferModal.tsx[AU8L]: F:提供Obsidian双栏真实文件/文件夹传输，支持递归传收、分块下载、暂停继续、行内删改名及左右栏右键快捷菜单 | R:code:src/context/AppContext.tsx | A:FileTransferModal | S:移除远端离线/非桌面端伪造文件树及假上传兜底，右键菜单按local/remote侧分派传收与复制路径
+PortMappingModal.tsx[AU6M]: F:管理Obsidian Titanium真实TCP端口映射规则，支持自动扫描远端服务、一键映射、二进制直通徽章、自环/拒绝错误区分与实时转发字节统计 | R:code:src/context/AppContext.tsx | A:PortMappingModal | S:打开自动触发scanDevicePorts，按transportMode与lastErrorCode分别展示二进制直通、自环保护(PORT_SELF_LOOP)及远端端口未监听(PORT_REFUSED)
+RemoteTerminalModal.tsx[AU7S]: F:封装本机Electron IPC与跨机Signaling/WebRTC远端终端RPC适配器，挂载Obsidian风格TerminalWorkspace弹窗并支持弹出独立OS窗口 | R:code:src/context/AppContext.tsx,code:src/components/tools/TerminalWorkspace.tsx | A:RemoteTerminalModal | S:弹出独立窗口时仅closeTerminal与detach标签而不kill远端PTY进程；使用z-[65]浮于远控层上方
+TerminalWorkspace.tsx[AU8L]: F:实现Obsidian Titanium暗色多标签终端工作区：显示Rust PTY后端状态徽标、xterm渲染、持久会话侧栏与独立窗拖动 | R:code:src/components/tools/RemoteTerminalModal.tsx,code:src/App.tsx,code:src/types/native.ts | A:TerminalWorkspace,TerminalWorkspaceProps | S:各标签保留独立XTerm实例且切换仅用CSS hidden防丢scrollback；早到输出经earlyQueueRef缓存
+ChromeWorkspace.tsx[AU8L]: F:实现Obsidian深色远程Chrome工作区：多标签、双模切换、地址栏/书签、键鼠IME映射、帧ACK回执与md+可见RTT/W/节流遥测条 | R:code:src/components/tools/RemoteChromeModal.tsx,code:src/App.tsx | A:ChromeWorkspace,ChromeWorkspaceProps | S:pendingDetachTimers延迟150ms防StrictMode误掐断；帧ACK结合rAF与50ms兜底定时器竞速触发；底色统一Obsidian(#050608/#0C0D10/#13151A)
+RemoteChromeModal.tsx[AU7S]: F:封装本机IPC与跨机Signaling/WebRTC远程Chrome RPC适配器，挂载Obsidian遮罩(bg-black/70)ChromeWorkspace弹窗并转发frame_ack | R:code:src/context/AppContext.tsx,code:src/components/tools/ChromeWorkspace.tsx | A:RemoteChromeModal | S:弹出独立窗口时仅分离当前弹窗不杀远端Chrome，透传loadError及frameSeq/ackRttMs/windowSize/droppedFrames字段
+
+===/<repository>/src/context/===
+AppContext.tsx[AS9L]: F:应用状态门面层：编排4大状态机、4阶段建连进度、粘贴传输态、OS级PiP小窗与支持targetClientId直连的端口隧道启动 | R:code:shared/stateMachines.mjs,code:src/context/useAuthController.ts,code:src/context/useSecondScreenController.ts,code:src/context/hostRpcHandler.ts,code:src/services/apiClient.ts,code:shared/endpoints.mjs | A:AppProvider,useApp,StandaloneDesktopTarget | S:保持useApp零破坏兼容；startRuleTunnel优先使用rule.targetClientId避免跨账号隧道因未入本地设备列表失败
+hostRpcHandler.ts[AR8L]: F:宿主被控端RPC路由器与local:action执行器：分发fs/term/chrome/port/system与独立窗/本地隧道创建指令 | R:code:src/context/AppContext.tsx,code:shared/protocol.mjs | A:createHostRpcHandler,createLocalActionHandler | S:create_tunnel支持payload.device兜底与targetClientId透传，确保任意在线信令对端均可通过127.0.0.1 API建连
+useAuthController.ts[AI7M]: F:账号登录鉴权React Hook：以AuthSession状态机驱动login/register、logout、401过期与被踢下线流转 | R:code:shared/stateMachines.mjs,code:src/context/AppContext.tsx,code:src/services/apiClient.ts,code:shared/endpoints.mjs | A:useAuthController | S:必须经authenticating过渡才可进入authenticated；401或踢出时先入expired/kicked再清理凭据
+useSecondScreenController.ts[AB8L]: F:无线副屏控制器React Hook：以SecondScreen状态机协同macOS虚拟屏、原生/降级采集、RTC通道与分辨率热切换 | R:code:shared/stateMachines.mjs,code:src/context/AppContext.tsx,code:src/services/apiClient.ts,code:shared/endpoints.mjs | A:useSecondScreenController,computeVirtualDisplaySpec,computeTargetOrientationModes,computeScaleModesForOrientation | S:启动/停止/重配阶段经FSM与ReconfigBusy双重互斥，重配finally先退出reconfiguring再续跑
+
+===/<repository>/src/data/===
+mockData.ts[CD5T]: F:定义中性初始本机模板与DEFAULT_SETTINGS(含工具栏显隐与多屏循环默认热键)，通过resolveBackboneNodes加载默认节点 | R:code:shared/endpoints.mjs,code:src/types/remote.ts | A:INITIAL_DEVICES,DEFAULT_SETTINGS | S:节点列表源自shared/endpoints.mjs并支持VITE_*覆盖；默认账号loggedIn=false
+
+===/<repository>/src/services/===
+signalingClient.ts[EN7M]: F:封装WS信令客户端、15s超时RPC、Bearer专线鉴权与携HMAC accountToken的节点注册RegisterPayload | R:code:server/index.mjs,code:deploy/cloudflare-edge/src/index.ts,code:shared/endpoints.mjs | A:SignalingClient | S:getHttpBaseUrl异常时回退shared/endpoints.mjs DEFAULT_LOCAL_HTTP_URL；register载荷附带accountToken
+webrtcSession.ts[EN8L]: F:WebRTC四通道P2P与中继会话管理器：按实测STUN/可选TURN协商媒体与控制，并通过onConnectStage实时上报建连4阶段 | R:code:shared/endpoints.mjs,code:src/services/signalingClient.ts,code:src/context/AppContext.tsx | A:WebRTCSessionManager,STREAMER_CHANNELS | S:默认STUN池复用shared/endpoints.mjs；LAN跳过公网STUN；仅ice_stun/negotiating/first_frame推进阶段反馈
+inputTransformer.ts[EC6T]: F:实现Mac/Windows跨系统键盘映射、基于controllerOnlyShortcuts的动态热键拦截判断与applyEdgeSnap(<=2px吸附0/1) | R:code:src/components/session/LiveVideoViewport.tsx,code:src/utils/shortcutMatcher.ts,code:src/types/remote.ts | A:transformKeyEvent,clampNormalizedPoint,applyEdgeSnap | S:热键透传关闭时由matchesShortcut动态保留本地组合键；边缘2px容差吸附精确触发Dock/Menu
+nativeMediaDecoder.ts[EN7M]: F:实现WebCodecs硬件H.264/HEVC(含Main10 HDR10 codecId=5与Main444真彩codecId=6)解码及自适应采样率Int16 PCM播放 | R:code:src/components/session/LiveVideoViewport.tsx,code:native/macos/EasyRemoteMediaEngine.swift | A:NativeMediaDecoder,NativeAudioPlayer,MediaPacketPayload | S:扩展Profile配置异常时自动回退标准hvc1.1.6/avc1；feedPcmInt16Base64同时支撑48kHz系统声与16kHz语音麦克风
+apiClient.ts[EI7S]: F:前端统一HTTP客户端：收口全部REST接口请求，基于API_PATHS自动注入Bearer与X-Account-Token及统一超时/错误结构 | R:code:shared/protocol.mjs,code:shared/endpoints.mjs,code:src/context/useAuthController.ts,code:src/context/useSecondScreenController.ts,code:src/components/settings/SettingsModal.tsx | A:apiRequest,authLogin,authVerify,accountKick,fetchHealth,createSecondScreenSession | S:所有fetch请求统一走此模块，禁止在UI组件中散落裸fetch
+
+===/<repository>/src/types/===
+native.ts[DD6M]: F:声明window.easyRemoteNative完整TS契约，含PiP小窗、透明度/比例、系统热键捕获、Touch ID密码托管及Rust PTY/Chrome桥接 | R:code:electron/preload.cjs,code:src/components/common/PrivacyPermissionsChecklist.tsx,code:src/components/tools/TerminalWorkspace.tsx,code:src/context/AppContext.tsx | A:EasyRemoteNativeBridge,PrivacyPermissionsReport,ScannedPortService,NativeSystemInfo | S:全部新增IPC方法签名必须与preload.cjs及registerIpcHandlers.cjs保持严格一致
+remote.ts[DD6M]: F:定义Device、RemoteSessionConfig、ConnectStage、PasteFileTransferState、PortMappingRule(含targetClientId)与AppSettings类型 | R:code:src/context/AppContext.tsx,code:src/components/common/PasteFileProcessToast.tsx,code:src/components/session/LiveVideoViewport.tsx | A:Device,RemoteSessionConfig,ConnectStage,PasteFileTransferState,AppSettings | S:PortMappingRule区分binary/json传输模式并可携带targetClientId；AppSettings快捷键须与DEFAULT_SETTINGS一致
+
+===/<repository>/cli/===
+easyremote-cli.mjs[SC7L]: F:提供对标uuyc-cli的命令行入口与--json输出，支持version/status/device/assist/config/proxy、term/lterm实时终端与chrome远程控制/CDP隧道 | R:code:runtime/service.mjs,code:runtime/daemon.mjs,code:shared/configStore.mjs,code:runtime/subsystems/tmuxController.mjs,code:runtime/subsystems/chromeController.mjs | A:run,handleRemoteTermCommand,handleLocalTermCommand,handleChromeCommand | S:term与chrome连接信令均置ephemeral=true不污染peers列表；chrome tunnel在本地建立TCP代理按port:open就绪排队转发首发包
+
+===/<repository>/config/===
+streamer-config.json[FC5T]: F:定义Polaris 1.0.1流媒体编解码兼容策略规则及局域网直连/中转回退参数 | R:code:shared/streamerPolicy.mjs,code:server/index.mjs | A:transport,disable_h265_codec,set_max_decoder_cap | S:disable_h265_codec按角色/平台/显卡正则禁用H.265，relayFallbackTimeoutMs=5000ms
+
+===/<repository>/deploy/launchd/===
+com.easyremote.agent.plist[FC4T]: F:配置macOS LaunchAgent后台会话代理进程，在LoginWindow与Aqua阶段拉起service.mjs | R:code:runtime/service.mjs,code:runtime/hostServer.mjs | A:- | S:LimitLoadToSessionType覆盖LoginWindow与Aqua，携带--spawn-host守护无界面宿主
+com.easyremote.daemon.plist[FC4T]: F:配置macOS LaunchDaemon系统级守护进程，开机拉起EasyRemoteDaemon | R:code:runtime/daemon.mjs | A:- | S:KeepAlive=true与ThrottleInterval=5保障持久化守护与崩溃自动重启
+com.easyremote.ui.plist[FC3T]: F:配置macOS登录自启GUI客户端plist，以-startup参数拉起EasyRemote桌面前端 | R:code:electron/main.cjs | A:- | S:AssociatedBundleIdentifiers绑定com.easyremote.app
+
+===/<repository>/runtime/===
+daemon.mjs[SD7S]: F:实现EasyRemoteDaemon系统守护层：守护~/.easyremote/{logs,resume,transfers}目录、提供加密配置/设备偏好UDS RPC与Launchd诊断 | R:code:shared/configStore.mjs,code:runtime/udsRpc.mjs,code:runtime/subsystems/systemMetrics.mjs | A:EasyRemoteDaemon,DAEMON_SOCKET_PATH | S:监听/tmp或TMPDIR下的UDS，若已有外部Daemon存活自动skipIfAlive跳过绑定
+hostServer.mjs[EN8L]: F:实现独立无界面宿主服务EasyRemoteServer：承接fs/system/chrome/port RPC并异步await全部term:open/attach/resize/write/detach | R:code:runtime/service.mjs,code:runtime/subsystems/fileTransferEngine.mjs,code:runtime/subsystems/tmuxController.mjs,code:runtime/subsystems/chromeController.mjs | A:main | S:term:*通道统一await TmuxController异步方法以兼容Rust PTY守护进程Socket RPC
+service.mjs[SA8S]: F:实现EasyRemoteService双Socket仲裁层(controller/controlled)，代理Daemon配置、心跳保活、设备列表查询及子进程监管(--spawn-host) | R:code:runtime/daemon.mjs,code:runtime/hostServer.mjs,code:runtime/udsRpc.mjs | A:EasyRemoteService,SERVICE_CONTROLLER_SOCK,SERVICE_CONTROLLED_SOCK | S:双向隔离控制端与被控端UDS入口并提供service:echo/status诊断
+udsRpc.mjs[IB7S]: F:封装基于Unix Domain Socket(0600权限)的行分隔JSON-RPC服务端与超时客户端 | R:code:runtime/daemon.mjs,code:runtime/service.mjs | A:UdsRpcServer,callUdsRpc,resolveSocketPath | S:启动前检测外部存活实例防止同机多起冲突
+
+===/<repository>/runtime/subsystems/===
+fileTransferEngine.mjs[SS8M]: F:实现128/256KB分块断点续传与SHA-256校验引擎，提供relSubdir子目录安全拼接、递归遍历listRecursive及安全删改名removePath/renamePath | R:code:electron/hostAgent.cjs,code:runtime/hostServer.mjs | A:FileTransferEngine | S:assertNotProtectedRoot阻断根目录与用户主目录删改名，sanitizeRelSubdir过滤..防路径穿越
+proxyManager.mjs[EN7S]: F:实现macOS scutil系统代理探测、TCP端口握手测速与Electron session.setProxy规则映射 | R:code:electron/main.cjs,code:cli/easyremote-cli.mjs | A:detectSystemProxy,testProxy,toElectronProxyConfig | S:强制bypass内网RFC1918与127.0.0.1/.local地址，避免本地局域网信令走代理
+systemMetrics.mjs[IM6T]: F:采集宿主机CPU利用率、loadavg、内存、OS架构、有效局域网IPv4网卡及主网卡物理MAC地址 | R:code:electron/hostAgent.cjs,code:runtime/daemon.mjs | A:collectSystemMetrics | S:剔除198.18/198.19 TUN与169.254链路地址并忽略全零00:00:00:00:00:00 MAC
+tmuxController.mjs[IH8L]: F:多会话终端控制器：非tmux会话优先走Rust持久PTY守护进程，失败或强制tmux时无缝回退pty_bridge.py/tmux与pipe | R:code:runtime/subsystems/rustPtyClient.mjs,code:runtime/subsystems/pty_bridge.py,code:electron/hostAgent.cjs,code:runtime/hostServer.mjs | A:TmuxController | S:checkEnv暴露hasRustPty/ptyBackend；detach保活后台进程；dispose仅断开RPC Socket不杀持久PTY
+wolSender.mjs[EN5T]: F:构造IEEE 802.3 6xFF+16xMAC UDP魔术包向局域网广播唤醒休眠设备 | R:code:server/index.mjs,code:electron/main.cjs | A:sendWakeOnLan | S:使用dgram udp4开启setBroadcast后发往广播端口9
+nodeProber.mjs[EN6S]: F:并发探测骨干信令/health延迟与8路UDP STUN真实RTT，筛选最快前4路recommendedUrls用于P2P打洞 | R:code:shared/endpoints.mjs,code:electron/hostAgent.cjs,code:src/components/settings/SettingsModal.tsx | A:wsToHealthUrl,probeSingleNode,probeBackboneNodes,DEFAULT_PUBLIC_STUN_POOL,probeSingleStun,probeStunServers | S:复用shared/endpoints.mjs DEFAULT_STUN_POOL；强制校验RFC5389 0x0101与1800ms超时
+pty_bridge.py[RH7M]: F:零外部依赖Python3 POSIX PTY桥接进程：通过pty.fork分配真实controlling TTY，转发base64 I/O、TIOCSWINSZ+SIGWINCH窗口尺寸同步与信号退出 | R:code:runtime/subsystems/tmuxController.mjs | A:main,set_winsize | S:写每行JSON输出后必须flush以防提示符卡滞；捕获OSError EIO作子进程正常EOF避免抛出堆栈
+chromeController.mjs[IH8L]: F:基于原生Chrome/Chromium与CDP实现无头/有头双模浏览器引擎：单飞锁、node:http直连、FrameWindow Held-ACK滑动窗口背压与DOM键鼠注入 | R:code:electron/hostAgent.cjs,code:runtime/hostServer.mjs | A:ChromeController,FrameWindow,normalizeChromeUrl | S:FrameWindow基于EWMA RTT动态调窗(1..3)并在客户端rAF确认前暂扣Page.screencastFrameAck，排队覆盖即刻ACK旧帧防阻塞；3.5s超时自动清理
+lanDiscovery.mjs[IN6S]: F:向局域网各子网广播发送easyremote:discover并探测本机/health，按同账号匹配与RTT排序返回信令服务端列表 | R:code:server/index.mjs,code:electron/hostAgent.cjs | A:discoverLanSignalingServers | S:UDP 9447两次广播探测并结合localIps识别isLocalHost；排序优先级为sameAccountMatch>isLocalHost>clients>rttMs
+portScanner.mjs[IN7L]: F:扫描本机macOS/Linux/Windows监听端口并发起127.0.0.1/::1自适应HTTP与/json/version探测，识别Vite、Next.js、T3 Code、Orca及CDP服务 | R:code:electron/hostAgent.cjs | A:scanListeningPorts | S:强制排除9446/9447端口、15s缓存与1s探测；loopbackHttpGetAuto兼容IPv6-only(::1/::)回退IPv4
+rustPtyClient.mjs[IR8M]: F:管理Rust easyremote-terminal-host守护进程Unix Socket长连接，支持按需拉起、断连恢复、行分隔JSON RPC及输出/退出异步推送 | R:code:native/easyremote-terminal-host/src/main.rs,code:runtime/subsystems/tmuxController.mjs | A:RustPtyClient | S:disconnect仅断开本地Socket而不终止后台守护进程中的持久PTY会话
+
+===/<repository>/shared/===
+configStore.mjs[SC8M]: F:管理~/.easyremote/原子配置与AES-256-GCM/DPAPI加密凭据库(Relay/Account Token及设备锁屏托管密码)，彻底隔离config.json明文 | R:code:electron/main.cjs,code:runtime/daemon.mjs,code:server/index.mjs | A:loadConfig,saveConfig,hasDeviceUnlockPassword,setDeviceUnlockPassword,getDeviceUnlockPassword | S:deviceUnlockPasswords加密存于secrets.enc绝不落入config.json；空signalingToken不覆盖已有密文
+protocol.mjs[CB7M]: F:定义前后端统一通信协议契约：DataChannel常量、REST API路径、HTTP鉴权头、WS事件枚举、全量RPC动作、错误码及能力协商 | R:code:electron/hostAgent.cjs,code:runtime/hostServer.mjs,code:src/context/hostRpcHandler.ts,code:src/services/apiClient.ts,code:server/index.mjs,code:deploy/cloudflare-edge/src/index.ts | A:DATA_CHANNELS,API_PATHS,ERROR_CODES,WS_TYPES,RPC_ACTIONS,buildLocalAbilityMap | S:Electron桌面端自动申报ct_remote_chrome与ct_portmapping
+streamerPolicy.mjs[SC6T]: F:加载streamer-config.json并按角色/平台/GPU/机型求值输出H.265禁用判断与最大解码规格限制 | R:code:server/index.mjs,code:electron/hostAgent.cjs,code:runtime/service.mjs | A:loadStreamerConfig,evaluateStreamerPolicy | S:正则规则容错解析，异常配置回退安全默认值
+endpoints.d.mts[CD4T]: F:为shared/endpoints.mjs提供TypeScript类型声明(STUN池、骨干节点及默认值导出) | R:code:shared/endpoints.mjs,code:src/data/mockData.ts | A:StunPoolEntry,BackboneNodeEntry | S:-
+endpoints.mjs[CC7T]: F:全仓唯一默认端点与STUN池配置源：定义9446/9447端口、LAN/阿里云/CF节点、环境变量覆写函数及8路国内外STUN池 | R:code:shared/endpoints.d.mts,code:src/data/mockData.ts,code:server/index.mjs,code:deploy/cloudflare-edge/src/index.ts | A:DEFAULT_SIGNALING_PORT,DEFAULT_DISCOVERY_PORT,DEFAULT_STUN_POOL,getDefaultStunIceServers,getDefaultIceServers,resolveBackboneNodes | S:客户端经VITE_*覆盖，Node端经EASYREMOTE_*覆盖，禁止业务文件再重复硬编码
+ipcChannels.cjs[CC7S]: F:统一声明Electron主进程与preload全部109个IPC调用通道常量（含PiP、透明度/比例、系统热键、Touch ID解锁）与15个事件广播常量 | R:code:electron/ipc/registerIpcHandlers.cjs,code:electron/main.cjs,code:electron/preload.cjs,code:tests/protocol-contract.test.mjs | A:IPC_CHANNELS,IPC_EVENTS | S:受tests/protocol-contract.test.mjs对preload.cjs与registerIpcHandlers.cjs执行1:1集合相等断言约束
+ipcChannels.d.cts[CD3T]: F:为shared/ipcChannels.cjs提供TypeScript类型声明 | R:code:shared/ipcChannels.cjs | A:IPC_CHANNELS,IPC_EVENTS | S:-
+protocol.d.mts[CD4T]: F:为shared/protocol.mjs提供API路径、WS消息、RPC动作与错误码的TypeScript契约声明 | R:code:shared/protocol.mjs | A:DATA_CHANNELS,API_PATHS,ERROR_CODES,WS_TYPES,RPC_ACTIONS | S:-
+stateMachine.d.mts[FC6T]: F:共享有限状态机微内核TypeScript声明文件，导出StateMachine、TransitionResult与createStateMachine泛型签名 | R:code:shared/stateMachine.mjs | A:StateMachine,TransitionResult,TransitionEntry,createStateMachine,canTransitionInTable | S:使用.d.mts后缀配合tsc ESNext模块解析，避免.mjs导入报TS7016
+stateMachine.mjs[CG8S]: F:零依赖共享有限状态机微内核：提供迁移表校验、终态锁死、assertTransition抛错守卫与有界历史环形队列 | R:code:shared/stateMachines.mjs,code:shared/stateMachine.d.mts | A:createStateMachine,canTransitionInTable | S:非法或终态迁移只返回ok=false且不改写当前状态；onTransition异常被隔离
+stateMachines.d.mts[FC7S]: F:五大核心域状态机TypeScript声明文件，定义Room、RemoteSession、SecondScreen、TransferTask与Auth状态类型及工厂签名 | R:code:shared/stateMachines.mjs,code:shared/stateMachine.d.mts | A:RoomState,RemoteSessionState,SecondScreenFsmState,TransferState,AuthSessionState | S:使用.d.mts后缀供src渲染进程与TS严格模式直接类型推导
+stateMachines.mjs[CB9M]: F:定义Room、RemoteSession、SecondScreen、TransferTask与AuthSession五大核心域状态表及工厂/守卫函数 | R:code:shared/stateMachine.mjs,code:server/roomManager.mjs,code:src/context/AppContext.tsx,code:src/context/useAuthController.ts,code:src/context/useSecondScreenController.ts | A:createRoomStateMachine,createRemoteSessionStateMachine,createSecondScreenStateMachine,canTransitionTransferStatus,createAuthStateMachine | S:Transfer终态集合(done/cancelled/failed)与Room终态(closed)严格锁定不可逆转
+
+===/<repository>/deploy/aliyun-ecs/===
+Caddyfile[OC4T]: F:配置Caddy反向代理与自动HTTPS/WSS终止，将{$EASYREMOTE_DOMAIN}流量转发至easyremote-relay:9446并透传X-Real-IP | R:code:deploy/aliyun-ecs/docker-compose.yml | A:- | S:-
+Dockerfile[OV5T]: F:构建阿里云ECS上的EasyRemote节点容器镜像，打包server/shared/config/runtime并监听9446端口 | R:code:server/index.mjs,code:deploy/aliyun-ecs/docker-compose.yml | A:- | S:使用--omit=dev --ignore-scripts避免容器构建阶段触发macOS原生编译
+README.md[SG3T]: F:说明阿里云ECS自建公网专线与Coturn P2P穿透的三容器拓扑、安全组端口及.env启动步骤 | R:code:deploy/aliyun-ecs/docker-compose.yml,code:deploy/aliyun-ecs/deploy.sh | A:- | S:-
+deploy.sh[OV4T]: F:校验.env存在后执行docker compose up -d --build一键拉起ECS中转、Caddy与Coturn栈 | R:code:deploy/aliyun-ecs/docker-compose.yml | A:- | S:-
+docker-compose.yml[OC6T]: F:编排easyremote-relay、caddy与host网络模式coturn容器，注入AUTH_TOKEN与TURN HMAC密钥环境变量 | R:code:deploy/aliyun-ecs/Dockerfile,code:deploy/aliyun-ecs/Caddyfile,code:deploy/aliyun-ecs/turnserver.conf | A:easyremote-relay,caddy,coturn | S:coturn必须启用network_mode: host以开放49152-65535 UDP媒体中继端口
+turnserver.conf[FN5T]: F:配置Coturn RFC TURN/STUN服务端口(3478/5349)、use-auth-secret动态凭证及禁用回环与组播 | R:code:deploy/aliyun-ecs/docker-compose.yml,code:server/index.mjs | A:- | S:-
+docker-compose.nginx.yml[OC5T]: F:定义ECS双容器编排，运行easyremote-relay(:9446)与host网络easyremote-coturn(:3478及TLS:5349预留) | R:code:deploy/aliyun-ecs/Dockerfile,code:deploy/aliyun-ecs/nginx-easyremote.conf,code:deploy/aliyun-ecs/.env.example | A:easyremote-relay,easyremote-coturn | S:禁止绑定80/443以免冲突宿主机已有Nginx，coturn使用TLS 5349预留端口并限流max-bps
+nginx-easyremote.conf[FC4T]: F:配置remote.example.com的HTTPS/WSS反代至127.0.0.1:9446，托管dist静态资源与/downloads/安装包分发 | R:code:deploy/aliyun-ecs/docker-compose.nginx.yml | A:remote.example.com | S:根路径按HTTP Upgrade=websocket透传以兼容桌面端直连；/downloads/加Content-Disposition附件头并禁用缓存
+.env.example[OC4T]: F:提供阿里云ECS服务端环境变量模板，覆盖信令端口、管理员Token、CF Realtime TURN及多节点Coturn中继池配置 | R:code:deploy/aliyun-ecs/docker-compose.nginx.yml,code:server/modules/relayPoolService.mjs | A:EASYREMOTE_PORT,EASYREMOTE_AUTH_TOKEN,EASYREMOTE_TURN_URL,EASYREMOTE_EXTRA_RELAYS_JSON | S:RELAY_BITRATE_KBPS=4000仅约束公网中转，P2P直连不限速；严禁提交填写真实密钥的.env
+
+===/<repository>/deploy/cloudflare-edge/===
+README.md[SG3T]: F:说明Cloudflare Workers + Durable Objects边缘信令与中转节点的安装、密钥配置及wrangler deploy上线流程 | R:code:deploy/cloudflare-edge/wrangler.jsonc,code:deploy/cloudflare-edge/src/index.ts | A:- | S:-
+package.json[FC4T]: F:声明Cloudflare Edge边缘中转Worker脚本（含sync:html、pretypecheck/predeploy自动同步副屏模板）并锁定wrangler@4.160.0 | R:code:deploy/cloudflare-edge/wrangler.jsonc,code:deploy/cloudflare-edge/tsconfig.json,code:deploy/cloudflare-edge/scripts/sync-second-screen.mjs | A:scripts | S:锁定wrangler@4.160.0规避最新版上游缺失@cloudflare/kv-asset-handler@0.5.1导致npm安装失败
+tsconfig.json[FC3T]: F:配置Cloudflare Edge Worker的ES2022严格模式TypeScript编译并显式限定lib为ES2022 | R:code:deploy/cloudflare-edge/src/index.ts | A:- | S:显式设lib:["ES2022"]与skipLibCheck防DOM冲突
+wrangler.jsonc[FC5T]: F:声明easyremote-edge-relay Worker入口、SIGNAL_HUB Durable Object绑定、v1 SQLite迁移与日志/链路追踪可观测性 | R:code:deploy/cloudflare-edge/src/index.ts | A:durable_objects,migrations,observability | S:SIGNAL_HUB必须配置new_sqlite_classes以启用DO内嵌SQLite节点表
+
+===/<repository>/deploy/cloudflare-edge/src/===
+index.ts[EN8L]: F:实现Cloudflare Workers+SQLite DO边缘信令、邮箱/手机/遗留ID账号注册鉴权、HMAC令牌、副屏与/api/v1/tunnel-ws透传 | R:code:deploy/cloudflare-edge/wrangler.jsonc,code:shared/endpoints.mjs,code:shared/protocol.mjs,code:server/index.mjs | A:EasyRemoteSignalHub,Env | S:ICE列表复用shared/endpoints.mjs；email/phone注册密码>=6位且login/verify/kick与WS register强制HMAC校验
+secondScreenHtml.ts[FC3T]: F:自动生成的无线副屏HTML字符串内嵌模块，供Cloudflare Workers边缘路由无磁盘读取直接托管 | R:code:deploy/cloudflare-edge/scripts/sync-second-screen.mjs,code:deploy/cloudflare-edge/src/index.ts | A:SECOND_SCREEN_HTML | S:由sync-second-screen.mjs自动覆写，严禁手工编辑
+
+===/<repository>/scripts/===
+install-launchd.sh[OV5T]: F:生成并加载/卸载~/Library/LaunchAgents/com.easyremote.agent.plist，实现macOS登录自启EasyRemoteService无界面宿主守护 | R:code:runtime/service.mjs,code:package.json | A:- | S:使用gui/$(id -u)域bootstrap与bootout管理用户级LaunchAgent
+pack-mac-app.sh[OV6T]: F:编译原生二进制与前端产物并将Electron.app复用打包为dist-app/EasyRemote.app，配置Info.plist标识符、权限描述及ad-hoc codesign签名 | R:code:package.json,code:electron/main.cjs | A:- | S:打包前删除default_app.asar并写入NSCamera/Audio/Accessibility/ScreenCaptureUsageDescription后执行codesign
+
+===/<repository>/src/utils/===
+qrCode.ts[KG6M]: F:纯TypeScript实现ISO/IEC 18004字节模式Level L(版本1..8)二维码矩阵生成器，支持GF(256)纠错编码供无线副屏与移动端扫码连接 | R:code:src/components/secondscreen/SecondScreenView.tsx,code:src/components/layout/Sidebar.tsx | A:generateQrMatrix | S:最大载荷约154 UTF-8字节，生成前需确保配对URL精简防止超长溢出
+shortcutMatcher.ts[CU4S]: F:解析设置中心多平台快捷键字符串并用KeyboardEvent.code回退匹配macOS Option死键，同步转换为Electron Accelerator格式 | R:code:src/context/AppContext.tsx,code:src/components/session/LiveVideoViewport.tsx,code:src/components/session/RemoteSessionOverlay.tsx | A:matchesShortcut,toElectronAccelerator | S:macOS Option组合键产生非ASCII字符，必须同时归一化e.code以保准确拦截
+wallpaperCompress.ts[CU3S]: F:基于离屏Canvas将本地图片按最大边长缩放并压缩为JPEG DataURL供隐私屏保自定义壁纸复用 | R:code:src/components/session/FloatingControlBar.tsx,code:src/components/settings/SettingsModal.tsx | A:compressImageToDataUrl | S:限制最大边长1280px与0.78质量以控制信令与持久化体积
+
+===/<repository>/native/linux/===
+easyremote_linux_helper.sh[IH5T]: F:Linux原生运行时壳入口：定位Python3并启动常驻型easyremote_linux_runtime.py服务 | R:code:native/linux/easyremote_linux_runtime.py,code:runtime/native/platformProvider.mjs,code:electron/hostAgent.cjs | A:- | S:将全部参数(含--serve)透传至Python3运行时并执行exec替换进程
+easyremote_linux_runtime.py[IH7M]: F:Linux Wayland/X11统一辅助运行时：识别Hyprland/KDE/X11并执行多屏键鼠(含侧键8/9与ydotool位或掩码)、剪贴板、截屏、静音/锁屏与keyring | R:code:native/linux/easyremote_linux_helper.sh,code:runtime/native/platformProvider.mjs,code:electron/hostAgent.cjs | A:main,detect_environment | S:按stdin/stdout行分隔JSON同步响应并每次flush；Wayland侧键通过整数位或(ev_bits|bval)避免十六进制拼接截断
+
+===/<repository>/native/windows/===
+EasyRemoteWinHelper.ps1[IH7M]: F:Windows增强助手：支持-Serve长驻JSON服务、Per-Monitor DPI、多屏偏移、侧键XBUTTON(back/forward)、水平滚轮、静音与DPAPI凭据保护 | R:code:runtime/native/platformProvider.mjs,code:shared/configStore.mjs,code:electron/hostAgent.cjs | A:EasyRemoteWin32,Resolve-VkCode | S:启动即调用SetProcessDPIAware并按虚拟桌面Bounds映射坐标；侧键通过XDOWN/XUP(0x0080/0x0100)+mouseData(1/2)注入
+
+===/<repository>/deploy/cloudflare-edge/scripts/===
+sync-second-screen.mjs[XV3T]: F:构建期读取server/secondScreenClient.html并生成Cloudflare Worker内嵌导出模块secondScreenHtml.ts | R:code:server/secondScreenClient.html,code:deploy/cloudflare-edge/src/secondScreenHtml.ts | A:- | S:通过package.json predeploy/pretypecheck触发同步
+
+===/<repository>/native/easyremote-terminal-host/===
+Cargo.toml[FC5T]: F:定义Rust持久化PTY守护进程包清单，引入portable-pty、alacritty_terminal、serde_json、base64与Unix libc | R:code:native/easyremote-terminal-host/src/main.rs,code:runtime/subsystems/rustPtyClient.mjs | A:- | S:在Darwin27环境发布编译需设CARGO_PROFILE_RELEASE_STRIP=none以防proc-macro动态库链接错位
+
+===/<repository>/native/easyremote-terminal-host/src/===
+main.rs[IR8L]: F:实现Rust持久化PTY守护进程：管理portable-pty+alacritty_terminal 5000行网格与128KB环形回放、0600 Socket RPC及Anti-XOFF写控 | R:code:native/easyremote-terminal-host/Cargo.toml,code:runtime/subsystems/rustPtyClient.mjs,code:runtime/subsystems/tmuxController.mjs | A:run_unix_daemon,handle_request,wait_fd_writable_and_write | S:写入前libc::poll POLLOUT 2s防Ctrl-S阻塞；Socket权限0600且父目录权限兼容/tmp等系统目录
+
+===/<repository>/runtime/native/===
+platformProvider.mjs[CN8M]: F:定义跨平台原生Provider注册中心：统一darwin/win32/linux能力声明、辅助进程启动spec、Dead-Key/IME/Numpad键码归一化及锁屏/静音命令 | R:code:electron/hostAgent.cjs,code:native/macos/EasyRemoteInputHelper.swift,code:native/windows/EasyRemoteWinHelper.ps1,code:native/linux/easyremote_linux_runtime.py | A:registerPlatformProvider,createPlatformProvider,normalizeInputCommand | S:无死键单独映射时isDeadKey降级为noop；组合字符与CJK统一归一化为text_input
+
+===/<repository>/electron/ipc/===
+registerIpcHandlers.cjs[EB8L]: F:分7大领域注册Electron全部117个IPC处理器，含PiP小窗、窗口防录屏/热键穿透、Touch ID密码、一键隐私授权、托盘状态与签名更新 | R:code:electron/main.cjs,code:electron/hostAgent.cjs,code:electron/updater.cjs,code:shared/ipcChannels.cjs,code:shared/configStore.mjs | A:registerIpcHandlers | S:全通道引用shared/ipcChannels.cjs并与preload.cjs断言1:1对齐；SET_CLOSE_ACTION与UPDATE_TRAY_STATUS联动刷新托盘
+
+===/<repository>/server/modules/===
+authService.mjs[EB8L]: F:服务端账号与设备绑定子系统：管理scrypt密码哈希、0600签名密钥、HMAC-SHA256账号Token签发校验及kick/device接口 | R:code:server/index.mjs,code:shared/protocol.mjs | A:createAuthService,hashAccountPassword,verifyAccountPassword,isSamePhysicalDevice,safeTokenEquals | S:无默认值弱密码；login/register分流并强制校验X-Account-Token与同账号归属
+discoveryBeacon.mjs[EN5T]: F:UDP局域网发现信标服务：监听9447端口响应easyremote:discover广播并回传本机端口、局域网IP与在线账号摘要 | R:code:server/index.mjs | A:startDiscoveryBeacon | S:信标错误仅告警降级关闭socket，不阻塞主信令服务启动
+localActionApi.mjs[EN7M]: F:提供127.0.0.1环回本地动作API(/api/v1/local/*)：校验0600 local_action_token并将open-window/tunnel转交本机Electron | R:code:server/index.mjs,code:server/modules/authService.mjs,code:shared/protocol.mjs,code:shared/endpoints.mjs | A:createLocalActionApi | S:严禁非环回IP访问，禁止代理9446/9447自环端口；open_window与create_tunnel均附带device摘要透传给本机Electron
+secondScreenHub.mjs[EN7L]: F:无线副屏服务Hub：托管PWA页面与manifest、会话创建销毁、节流二进制帧分发及WebRTC副屏信令转发 | R:code:server/index.mjs,code:server/secondScreenClient.html,code:shared/protocol.mjs | A:createSecondScreenHub | S:二进制帧按0xAC背压和64KB bufferedAmount窗口限流发送，host断连广播second_screen:closed
+tunnelRelay.mjs[EN7S]: F:二进制TCP直通隧道中继模块：配对controller与host在/api/v1/tunnel-ws的二进制Socket并支持2MB首包缓冲与15s配对超时 | R:code:server/index.mjs | A:createTunnelRelay | S:严禁向tunnel-ws发送welcome JSON文本帧，断连或缓冲超限联动关闭对端
+
+===/<repository>/deploy/relay-node/===
+docker-compose.coturn.yml[OC4T]: F:定义独立VPS/CN2跨境Coturn 4.6-alpine中继节点一键Compose编排，端口:3478及49152-50152 | R:code:deploy/aliyun-ecs/.env.example,code:server/modules/relayPoolService.mjs | A:coturn-relay | S:强制--denied-peer-ip屏蔽10/172.16/192.168/127/169.254私网与回环地址以防止TURN SSRF代理内网

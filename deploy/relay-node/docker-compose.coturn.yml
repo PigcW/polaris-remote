@@ -1,0 +1,30 @@
+# 独立 TURN 中继节点一键部署（适用于搬瓦工 CN2 GIA / 海外 VPS / 多地区中继扩展）
+# 使用方法：
+# 1) 在目标服务器新建 .env，写入 TURN_SECRET=你的长随机密钥 和 REALM=你的域名
+# 2) 运行：docker compose -f docker-compose.coturn.yml up -d
+# 3) 放行防火墙端口：UDP/TCP 3478 与 UDP 49152-50152
+# 4) 在主控端 .env 填入 EASYREMOTE_CN2_TURN_URL=turn:<服务器IP>:3478 和 EASYREMOTE_CN2_TURN_SECRET=<同上密钥>
+
+services:
+  coturn-relay:
+    image: coturn/coturn:4.6-alpine
+    container_name: polaris-coturn-relay
+    restart: unless-stopped
+    network_mode: host
+    command:
+      - "-n"
+      - "--log-file=stdout"
+      - "--listening-port=3478"
+      - "--min-port=49152"
+      - "--max-port=50152"
+      - "--use-auth-secret"
+      - "--static-auth-secret=${TURN_SECRET}"
+      - "--realm=${REALM:-remote.example.com}"
+      - "--fingerprint"
+      - "--no-multicast-peers"
+      - "--no-cli"
+      - "--denied-peer-ip=10.0.0.0-10.255.255.255"
+      - "--denied-peer-ip=172.16.0.0-172.31.255.255"
+      - "--denied-peer-ip=192.168.0.0-192.168.255.255"
+      - "--denied-peer-ip=127.0.0.0-127.255.255.255"
+      - "--denied-peer-ip=169.254.0.0-169.254.255.255"

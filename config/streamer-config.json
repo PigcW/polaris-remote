@@ -1,0 +1,26 @@
+{
+  "version": "1.0.1",
+  "disable_h265_codec": [
+    {
+      "enable": true,
+      "roles": ["controller"],
+      "platforms": ["windows"],
+      "graphic_cards": ["GTX\\s*7", "GT\\s*7", "GTX\\s*9", "GT\\s*9"]
+    }
+  ],
+  "set_max_decoder_cap": [
+    {
+      "enable": true,
+      "platforms": ["android"],
+      "brands": ["Lenovo"],
+      "models": ["TB371FC"]
+    }
+  ],
+  "transport": {
+    "preferLanDirect": true,
+    "relayFallbackTimeoutMs": 5000,
+    "maxLanBitrateMbps": 25,
+    "relayDefaultFps": 24,
+    "relayMaxWidth": 1440
+  }
+}

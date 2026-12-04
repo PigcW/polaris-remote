@@ -1,0 +1,44 @@
+services:
+  easyremote-relay:
+    build:
+      context: ../..
+      dockerfile: deploy/aliyun-ecs/Dockerfile
+    restart: unless-stopped
+    environment:
+      - EASYREMOTE_PORT=9446
+      - EASYREMOTE_AUTH_TOKEN=${EASYREMOTE_AUTH_TOKEN}
+      - EASYREMOTE_TURN_URL=${EASYREMOTE_TURN_URL}
+      - EASYREMOTE_TURN_SECRET=${EASYREMOTE_TURN_SECRET}
+    ports:
+      - "127.0.0.1:9446:9446"
+
+  caddy:
+    image: caddy:2.9-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - EASYREMOTE_DOMAIN=${EASYREMOTE_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - easyremote-relay
+
+  coturn:
+    image: coturn/coturn:4.6-alpine
+    restart: unless-stopped
+    network_mode: host
+    command:
+      - "-c"
+      - "/etc/coturn/turnserver.conf"
+      - "--static-auth-secret=${EASYREMOTE_TURN_SECRET}"
+      - "--realm=${EASYREMOTE_DOMAIN}"
+    volumes:
+      - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
+
+volumes:
+  caddy_data:
+  caddy_config:

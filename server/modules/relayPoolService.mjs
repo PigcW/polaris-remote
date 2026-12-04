@@ -1,0 +1,195 @@
+import crypto from 'node:crypto'
+import { getDefaultIceServers } from '../../shared/endpoints.mjs'
+
+/**
+ * Generates time-limited HMAC-SHA1 coturn credentials (RFC 5389 / coturn use-auth-secret).
+ */
+export function createStaticTurnServer({
+  id = 'relay-turn',
+  name = 'TURN Relay',
+  region = 'CN',
+  urls,
+  secret,
+  userId = 'easyremote',
+  ttlSeconds = 43200,
+}) {
+  if (!urls || !secret) return null
+  const cleanUrls = Array.isArray(urls)
+    ? urls.map((u) => String(u || '').trim()).filter(Boolean)
+    : [String(urls).trim()].filter(Boolean)
+  if (cleanUrls.length === 0) return null
+
+  const unixExpiry = Math.floor(Date.now() / 1000) + Math.max(60, Number(ttlSeconds) || 43200)
+  const username = `${unixExpiry}:${String(userId || 'easyremote')}`
+  const credential = crypto.createHmac('sha1', String(secret)).update(username).digest('base64')
+  return {
+    node: { id, name, region },
+    iceServer: {
+      urls: cleanUrls.length === 1 ? cleanUrls[0] : cleanUrls,
+      username,
+      credential,
+    },
+  }
+}
+
+/**
+ * Fetches dynamic short-lived credentials from Cloudflare Realtime TURN (1 TB/month free tier).
+ */
+export async function fetchCloudflareRealtimeTurn({
+  tokenId,
+  apiToken,
+  ttlSeconds = 43200,
+  fetchImpl = fetch,
+}) {
+  const cleanId = String(tokenId || '').trim()
+  const cleanToken = String(apiToken || '').trim()
+  if (!cleanId || !cleanToken || typeof fetchImpl !== 'function') {
+    return []
+  }
+  const url = `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(cleanId)}/credentials/generate-ice-servers`
+  try {
+    const res = await fetchImpl(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cleanToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ ttl: Math.max(60, Math.min(86400, Number(ttlSeconds) || 43200)) }),
+      signal: AbortSignal.timeout(4000),
+    })
+    if (!res.ok) {
+      console.warn(`[RelayPool] Cloudflare Realtime TURN returned HTTP ${res.status}`)
+      return []
+    }
+    const body = await res.json().catch(() => null)
+    const raw = body?.iceServers
+    const list = Array.isArray(raw) ? raw : raw && typeof raw === 'object' ? [raw] : []
+    return list.filter((s) => s && s.urls && s.username && s.credential)
+  } catch (err) {
+    console.warn(`[RelayPool] Cloudflare Realtime TURN fetch failed: ${err?.message || err}`)
+    return []
+  }
+}
+
+function parseExtraRelaysJson(raw) {
+  if (!raw || typeof raw !== 'string') return []
+  try {
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed.filter((r) => r && r.urls && r.secret) : []
+  } catch {
+    console.warn('[RelayPool] Invalid EASYREMOTE_EXTRA_RELAYS_JSON ignored')
+    return []
+  }
+}
+
+/**
+ * Open-source pluggable multi-relay ICE/TURN credential pool supporting Cloudflare Realtime TURN
+ * plus any number of self-hosted coturn instances (e.g. Aliyun ECS BGP, BandwagonHost CN2 GIA).
+ */
+export function createRelayPoolService(env = process.env, { fetchImpl = fetch } = {}) {
+  const ttlSeconds = Math.max(300, Number(env.EASYREMOTE_TURN_TTL_SECONDS || 12 * 3600))
+  const relayBitrateCapKbps = Math.max(800, Number(env.EASYREMOTE_RELAY_BITRATE_KBPS || 4000))
+  const relayPreferHevc = env.EASYREMOTE_RELAY_PREFER_HEVC !== '0'
+
+  const cfTokenId = String(env.EASYREMOTE_CF_TURN_TOKEN_ID || '').trim()
+  const cfApiToken = String(env.EASYREMOTE_CF_TURN_API_TOKEN || '').trim()
+
+  const staticRelays = []
+  if (env.EASYREMOTE_TURN_URL && env.EASYREMOTE_TURN_SECRET) {
+    staticRelays.push({
+      id: 'relay-primary',
+      name: String(env.EASYREMOTE_TURN_NAME || '主节点 TURN 中继').trim(),
+      region: String(env.EASYREMOTE_TURN_REGION || 'CN').trim(),
+      urls: env.EASYREMOTE_TURN_URL,
+      secret: env.EASYREMOTE_TURN_SECRET,
+    })
+  }
+  if (env.EASYREMOTE_CN2_TURN_URL && env.EASYREMOTE_CN2_TURN_SECRET) {
+    staticRelays.push({
+      id: 'relay-cn2-gia',
+      name: String(env.EASYREMOTE_CN2_TURN_NAME || '搬瓦工 CN2 GIA 跨境中继').trim(),
+      region: String(env.EASYREMOTE_CN2_TURN_REGION || 'CN2-GIA').trim(),
+      urls: env.EASYREMOTE_CN2_TURN_URL,
+      secret: env.EASYREMOTE_CN2_TURN_SECRET,
+    })
+  }
+  for (const extra of parseExtraRelaysJson(env.EASYREMOTE_EXTRA_RELAYS_JSON)) {
+    staticRelays.push({
+      id: String(extra.id || `relay-${staticRelays.length + 1}`),
+      name: String(extra.name || '自定义 TURN 节点'),
+      region: String(extra.region || 'Custom'),
+      urls: extra.urls,
+      secret: extra.secret,
+    })
+  }
+
+  let cfCache = null // { servers: RTCIceServer[], expiresAtMs: number }
+
+  async function getCachedCloudflareTurn() {
+    if (!cfTokenId || !cfApiToken) return []
+    const now = Date.now()
+    if (cfCache && cfCache.expiresAtMs - now > 3600 * 1000 && cfCache.servers.length > 0) {
+      return cfCache.servers
+    }
+    const servers = await fetchCloudflareRealtimeTurn({
+      tokenId: cfTokenId,
+      apiToken: cfApiToken,
+      ttlSeconds,
+      fetchImpl,
+    })
+    if (servers.length > 0) {
+      cfCache = {
+        servers,
+        expiresAtMs: now + ttlSeconds * 1000,
+      }
+    }
+    return servers
+  }
+
+  function hasAnyTurn() {
+    return staticRelays.length > 0 || Boolean(cfTokenId && cfApiToken)
+  }
+
+  async function resolveIceCredentials({ userId = 'easyremote' } = {}) {
+    const iceServers = [...getDefaultIceServers(null, 6)]
+    const relayNodes = []
+
+    const cfServers = await getCachedCloudflareTurn()
+    if (cfServers.length > 0) {
+      iceServers.push(...cfServers)
+      relayNodes.push({
+        id: 'relay-cf-turn',
+        name: 'Cloudflare Realtime 全球免费中转',
+        region: 'Global',
+      })
+    }
+
+    for (const r of staticRelays) {
+      const built = createStaticTurnServer({
+        ...r,
+        userId,
+        ttlSeconds,
+      })
+      if (built) {
+        iceServers.push(built.iceServer)
+        relayNodes.push(built.node)
+      }
+    }
+
+    const turnEnabled = relayNodes.length > 0
+    return {
+      ok: true,
+      iceServers,
+      relayNodes,
+      relayBitrateCapKbps,
+      relayPreferHevc,
+      turnEnabled,
+      stunFallbackOnly: !turnEnabled,
+    }
+  }
+
+  return {
+    hasAnyTurn,
+    resolveIceCredentials,
+  }
+}

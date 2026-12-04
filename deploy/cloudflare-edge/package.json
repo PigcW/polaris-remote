@@ -1,0 +1,19 @@
+{
+  "name": "easyremote-edge-relay",
+  "version": "4.46.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "sync:html": "node scripts/sync-second-screen.mjs",
+    "dev": "npm run sync:html && wrangler dev",
+    "predeploy": "npm run sync:html",
+    "deploy": "wrangler deploy",
+    "pretypecheck": "npm run sync:html",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261129.1",
+    "typescript": "^5.8.3",
+    "wrangler": "4.160.0"
+  }
+}
