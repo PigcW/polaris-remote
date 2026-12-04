@@ -449,200 +449,27 @@ export class EasyRemoteSignalHub extends DurableObject<Env> {
         {
           ok: true,
           service: 'easyremote-edge-relay',
+          edition: 'community',
+          authEnabled: false,
           edge: 'cloudflare-workers-do',
           version: '4.46.0',
           clients: wsList.length,
           secondScreenSessions: this.secondScreenSessions.size,
           turnEnabled: Boolean(this.env.EASYREMOTE_TURN_URL && this.env.EASYREMOTE_TURN_SECRET),
-          passwordHashing: 'pbkdf2_sha256',
         },
         { headers: corsHeaders() }
       )
     }
 
-    if (url.pathname === '/api/v1/auth/login' && request.method === 'POST') {
-      const body = (await request.json().catch(() => ({}))) as Record<string, any>
-      const mode = body.mode === 'register' ? 'register' : 'login'
-      const registerType =
-        body.registerType === 'email' || body.registerType === 'phone' ? body.registerType : undefined
-      const rawIdentifier = String(
-        body.identifier ||
-          (registerType === 'email'
-            ? body.email
-            : registerType === 'phone'
-              ? body.phone
-              : body.email || body.phone || body.accountId) ||
-          ''
-      ).trim()
-      const parsed = parseAccountIdentifier(rawIdentifier, mode === 'register' ? registerType : undefined)
-      const nickname = String(body.nickname || '').trim()
-      const password = String(body.password || '')
-
-      if (parsed.type === 'invalid') {
-        return Response.json(
-          { ok: false, message: parsed.error || '请输入有效的账号标识' },
-          { status: 400, headers: corsHeaders() }
-        )
-      }
-      const minPwdLen = mode === 'register' && parsed.type !== 'legacy_id' ? 6 : 4
-      if (password.length < minPwdLen) {
-        return Response.json(
-          {
-            ok: false,
-            message: minPwdLen >= 6 ? '请设置至少 6 位账号密码' : '账号密码至少需要 4 位',
-          },
-          { status: 400, headers: corsHeaders() }
-        )
-      }
-
-      type AccountRow = { account_id: string; nickname: string; password_hash: string; email?: string; phone?: string }
-      const existing: AccountRow | undefined =
-        parsed.type === 'legacy_id'
-          ? this.ctx.storage.sql
-              .exec<AccountRow>(
-                'SELECT account_id, nickname, password_hash, email, phone FROM accounts WHERE account_id = ?',
-                parsed.value
-              )
-              .toArray()[0]
-          : parsed.type === 'email'
-            ? this.ctx.storage.sql
-                .exec<AccountRow>(
-                  'SELECT account_id, nickname, password_hash, email, phone FROM accounts WHERE lower(email) = ?',
-                  parsed.value
-                )
-                .toArray()[0]
-            : this.ctx.storage.sql
-                .exec<AccountRow>(
-                  'SELECT account_id, nickname, password_hash, email, phone FROM accounts WHERE phone = ?',
-                  parsed.value
-                )
-                .toArray()[0]
-
-      let nextHash = existing?.password_hash || ''
-      let resolvedAccountId = existing?.account_id || ''
-      let resolvedEmail = existing?.email || ''
-      let resolvedPhone = existing?.phone || ''
-
-      if (mode === 'register') {
-        if (existing) {
-          const existsMsg =
-            parsed.type === 'email'
-              ? '该邮箱已注册，请直接登录'
-              : parsed.type === 'phone'
-                ? '该手机号已注册，请直接登录'
-                : '该账号 ID 已存在，请直接登录'
-          return Response.json(
-            { ok: false, code: 'ACCOUNT_EXISTS', message: existsMsg },
-            { status: 409, headers: corsHeaders() }
-          )
-        }
-        if (parsed.type === 'legacy_id') {
-          resolvedAccountId = parsed.value
-        } else {
-          for (let i = 0; i < 64; i += 1) {
-            const rnd = new Uint32Array(1)
-            crypto.getRandomValues(rnd)
-            const candidate = String(100000000 + (rnd[0] % 900000000))
-            const conflict = this.ctx.storage.sql
-              .exec<{ account_id: string }>('SELECT account_id FROM accounts WHERE account_id = ?', candidate)
-              .toArray()[0]
-            if (!conflict) {
-              resolvedAccountId = candidate
-              break
-            }
-          }
-          if (!resolvedAccountId) {
-            resolvedAccountId = String(Date.now()).slice(-9)
-          }
-        }
-        resolvedEmail = parsed.type === 'email' ? parsed.value : ''
-        resolvedPhone = parsed.type === 'phone' ? parsed.value : ''
-        nextHash = await hashAccountPassword(password)
-      } else {
-        if (!existing) {
-          return Response.json(
-            { ok: false, code: 'ACCOUNT_NOT_FOUND', message: '账号不存在，请核对信息或切换至「注册新账号」' },
-            { status: 404, headers: corsHeaders() }
-          )
-        }
-        const verified = await verifyAccountPassword(password, existing.password_hash)
-        if (!verified.ok) {
-          return Response.json(
-            { ok: false, code: 'INVALID_PASSWORD', message: '账号或密码错误' },
-            { status: 401, headers: corsHeaders() }
-          )
-        }
-        if (verified.needsRehash) {
-          nextHash = await hashAccountPassword(password)
-        }
-      }
-
-      const defaultNick =
-        parsed.type === 'email'
-          ? parsed.value.split('@')[0]
-          : parsed.type === 'phone'
-            ? `手机用户 ${parsed.value.slice(-4)}`
-            : `用户 ${resolvedAccountId.slice(-4)}`
-      const finalNick = nickname || existing?.nickname || defaultNick
-      this.ctx.storage.sql.exec(
-        'INSERT OR REPLACE INTO accounts (account_id, nickname, password_hash, email, phone, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
-        resolvedAccountId,
-        finalNick,
-        nextHash,
-        resolvedEmail,
-        resolvedPhone,
-        Date.now()
-      )
-      const token = await this.signAccountToken(resolvedAccountId, finalNick)
+    if (url.pathname.startsWith('/api/v1/auth/') || url.pathname.startsWith('/api/v1/account/')) {
       return Response.json(
         {
-          ok: true,
-          account: {
-            accountId: resolvedAccountId,
-            nickname: finalNick,
-            email: resolvedEmail,
-            phone: maskPhone(resolvedPhone),
-            token,
-            loggedIn: true,
-          },
-          offlineDevices: this.getOfflineDevicesForAccount(resolvedAccountId),
+          ok: false,
+          code: 'COMMUNITY_EDITION',
+          message: '开源社区版边缘节点不包含账号登录体系，请直接使用设备码/验证码或 Token 连接',
         },
-        { headers: corsHeaders() }
+        { status: 501, headers: corsHeaders() }
       )
-    }
-
-    if (url.pathname === '/api/v1/account/kick' && request.method === 'POST') {
-      const body = (await request.json().catch(() => ({}))) as Record<string, any>
-      const verified = await this.verifyAccountToken(this.extractAccountToken(request, body))
-      if (!verified) {
-        return Response.json({ ok: false, code: 'UNAUTHORIZED', message: '请先登录有效账号' }, { status: 401, headers: corsHeaders() })
-      }
-      const targetWs = this.findPeerSocket(String(body.targetClientId || ''))
-      if (!targetWs) {
-        return Response.json({ ok: false, message: '目标设备不在线' }, { status: 404, headers: corsHeaders() })
-      }
-      const targetAtt = (targetWs.deserializeAttachment() as PeerAttachment | null) || this.sessions.get(targetWs)
-      if (!targetAtt?.accountId || targetAtt.accountId !== verified.accountId) {
-        return Response.json({ ok: false, code: 'FORBIDDEN', message: '无权踢出非同一账号的设备' }, { status: 403, headers: corsHeaders() })
-      }
-      targetWs.send(JSON.stringify({ type: 'session:kicked', message: '您的设备已被同账号其他端移除下线' }))
-      targetWs.close(4002, 'Kicked')
-      return Response.json({ ok: true }, { headers: corsHeaders() })
-    }
-
-    if (url.pathname === '/api/v1/account/device' && request.method === 'DELETE') {
-      const body = (await request.json().catch(() => ({}))) as Record<string, any>
-      const verified = await this.verifyAccountToken(this.extractAccountToken(request, body))
-      if (!verified) {
-        return Response.json({ ok: false, code: 'UNAUTHORIZED', message: '请先登录有效账号' }, { status: 401, headers: corsHeaders() })
-      }
-      const accountId = verified.accountId
-      const clientId = String(body.clientId || url.searchParams.get('clientId') || '').trim()
-      if (accountId && clientId) {
-        this.ctx.storage.sql.exec('DELETE FROM account_devices WHERE account_id = ? AND client_id = ?', accountId, clientId)
-        this.broadcastPeers()
-      }
-      return Response.json({ ok: true }, { headers: corsHeaders() })
     }
 
     if (url.pathname === '/api/v1/device/list') {
@@ -672,41 +499,6 @@ export class EasyRemoteSignalHub extends DurableObject<Env> {
       const token = url.searchParams.get('token') || ''
       this.secondScreenSessions.delete(token)
       return Response.json({ ok: true }, { headers: corsHeaders() })
-    }
-
-    if (url.pathname === '/api/v1/auth/verify' && request.method === 'POST') {
-      const body = (await request.json().catch(() => ({}))) as Record<string, any>
-      const rawToken = this.extractAccountToken(request, body)
-      const verified = await this.verifyAccountToken(rawToken)
-      if (!verified) {
-        return Response.json({ ok: false, message: '无效或已过期的凭证' }, { status: 401, headers: corsHeaders() })
-      }
-      const accountId = verified.accountId
-      const accRow = this.ctx.storage.sql
-        .exec<{ nickname: string; email?: string; phone?: string }>(
-          'SELECT nickname, email, phone FROM accounts WHERE account_id = ?',
-          accountId
-        )
-        .toArray()[0]
-      if (!accRow) {
-        return Response.json({ ok: false, message: '账号不存在或未登录过该节点' }, { status: 401, headers: corsHeaders() })
-      }
-      const offlineDevices = this.getOfflineDevicesForAccount(accountId)
-      return Response.json(
-        {
-          ok: true,
-          account: {
-            accountId,
-            nickname: accRow.nickname,
-            email: accRow.email || '',
-            phone: maskPhone(accRow.phone || ''),
-            token: rawToken,
-            loggedIn: true,
-          },
-          offlineDevices,
-        },
-        { headers: corsHeaders() }
-      )
     }
 
     if (url.pathname === '/api/v1/device/preferences') {

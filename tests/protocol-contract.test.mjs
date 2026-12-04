@@ -196,218 +196,251 @@ async function testModularServerContracts(tempHome) {
   const wsBase = `ws://127.0.0.1:${port}`
 
   try {
-    // ICE parity
+    // ICE parity & edition detection
+    const healthRes = await (await fetch(`${base}${API_PATHS.HEALTH}`)).json()
+    assert.equal(healthRes.ok, true)
+
     const iceRes = await (await fetch(`${base}${API_PATHS.ICE_CREDENTIALS}`)).json()
     assert.equal(iceRes.ok, true)
     assert.deepEqual(iceRes.iceServers, getDefaultIceServers(null, 6))
 
-    // Auth matrix: 400, 404, 200 register, 409 dup, 401 bad pw, verify ok/tampered
-    const r400 = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ accountId: '777000111', password: '', mode: 'register' }),
-    })
-    assert.equal(r400.status, 400)
-
-    const r404 = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ accountId: '777000111', password: 'goodpassword', mode: 'login' }),
-    })
-    assert.equal(r404.status, 404)
-
-    const regA = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ accountId: '777000111', nickname: 'Alice', password: 'alice-password', mode: 'register' }),
-    })
-    assert.equal(regA.status, 200)
-    const dataA = await regA.json()
-    assert.ok(dataA.account?.token?.includes('.'))
-
-    const regB = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ accountId: '777000222', nickname: 'Bob', password: 'bob-password', mode: 'register' }),
-    })
-    assert.equal(regB.status, 200)
-    const dataB = await regB.json()
-
-    const r409 = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ accountId: '777000111', password: 'alice-password', mode: 'register' }),
-    })
-    assert.equal(r409.status, 409)
-
-    const r401 = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ accountId: '777000111', password: 'wrong', mode: 'login' }),
-    })
-    assert.equal(r401.status, 401)
-
-    const verOk = await fetch(`${base}${API_PATHS.AUTH_VERIFY}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Account-Token': dataA.account.token },
-      body: JSON.stringify({}),
-    })
-    assert.equal(verOk.status, 200)
-
-    const verBad = await fetch(`${base}${API_PATHS.AUTH_VERIFY}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Account-Token': `${dataA.account.token}x` },
-      body: JSON.stringify({}),
-    })
-    assert.equal(verBad.status, 401)
-
-    // Email & Phone registration / normalization / duplicate / login / verify parity
-    const badEmailRes = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: 'not-an-email', registerType: 'email', password: 'password123', mode: 'register' }),
-    })
-    assert.equal(badEmailRes.status, 400)
-
-    const regEmailRes = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        identifier: 'DevUser@Example.COM',
-        registerType: 'email',
-        nickname: '邮箱用户',
-        password: 'password123',
-        mode: 'register',
-      }),
-    })
-    assert.equal(regEmailRes.status, 200)
-    const regEmailData = await regEmailRes.json()
-    assert.match(String(regEmailData.account?.accountId || ''), /^\d{9}$/)
-    assert.equal(regEmailData.account?.email, 'devuser@example.com')
-    assert.ok(regEmailData.account?.token?.includes('.'))
-
-    const dupEmailRes = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: 'devuser@example.com', registerType: 'email', password: 'password123', mode: 'register' }),
-    })
-    assert.equal(dupEmailRes.status, 409)
-
-    const loginEmailUpperRes = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: 'DEVUSER@EXAMPLE.COM', password: 'password123', mode: 'login' }),
-    })
-    assert.equal(loginEmailUpperRes.status, 200)
-    const loginEmailUpperData = await loginEmailUpperRes.json()
-    assert.equal(loginEmailUpperData.account?.accountId, regEmailData.account?.accountId)
-
-    const badPhoneRes = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: '12345', registerType: 'phone', password: 'password123', mode: 'register' }),
-    })
-    assert.equal(badPhoneRes.status, 400)
-
-    const regPhoneRes = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        identifier: '+86 138-0013-8000',
-        registerType: 'phone',
-        nickname: '手机同学',
-        password: 'password123',
-        mode: 'register',
-      }),
-    })
-    assert.equal(regPhoneRes.status, 200)
-    const regPhoneData = await regPhoneRes.json()
-    assert.match(String(regPhoneData.account?.accountId || ''), /^\d{9}$/)
-    assert.equal(regPhoneData.account?.phone, '138****8000')
-
-    const dupPhoneRes = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: '13800138000', registerType: 'phone', password: 'password123', mode: 'register' }),
-    })
-    assert.equal(dupPhoneRes.status, 409)
-
-    const loginPhoneRes = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: '138 0013 8000', password: 'password123', mode: 'login' }),
-    })
-    assert.equal(loginPhoneRes.status, 200)
-    const loginPhoneData = await loginPhoneRes.json()
-    assert.equal(loginPhoneData.account?.accountId, regPhoneData.account?.accountId)
-
-    const verPhoneRes = await fetch(`${base}${API_PATHS.AUTH_VERIFY}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Account-Token': loginPhoneData.account.token },
-      body: JSON.stringify({}),
-    })
-    assert.equal(verPhoneRes.status, 200)
-    const verPhoneData = await verPhoneRes.json()
-    assert.equal(verPhoneData.account?.phone, '138****8000')
-
-    // WS register spoofing protection & valid HMAC binding
-    const spoof = await openWs(wsBase)
-    spoof.ws.send(
-      JSON.stringify({
-        type: WS_TYPES.REGISTER,
-        clientId: 'spoof-1',
-        codeId: '100200300',
-        name: 'Spoof',
-        accountId: '777000111',
-        accountToken: 'bad.sig',
+    if (healthRes.authEnabled) {
+      // Auth matrix: 400, 404, 200 register, 409 dup, 401 bad pw, verify ok/tampered
+      const r400 = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountId: '777000111', password: '', mode: 'register' }),
       })
-    )
-    await sleep(150)
-    assert.equal(spoof.messages.find((m) => m.type === WS_TYPES.REGISTERED)?.peer?.accountId, '')
-    assert.equal(spoof.messages.find((m) => m.type === WS_TYPES.AUTH_REQUIRED)?.code, ERROR_CODES.INVALID_ACCOUNT_TOKEN)
+      assert.equal(r400.status, 400)
 
-    const alice = await openWs(wsBase)
-    alice.ws.send(
-      JSON.stringify({
-        type: WS_TYPES.REGISTER,
-        clientId: 'alice-1',
-        codeId: '100200301',
-        name: 'AliceMac',
-        accountId: '777000111',
-        accountToken: dataA.account.token,
+      const r404 = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountId: '777000111', password: 'goodpassword', mode: 'login' }),
       })
-    )
-    await sleep(150)
-    assert.equal(alice.messages.find((m) => m.type === WS_TYPES.REGISTERED)?.peer?.accountId, '777000111')
+      assert.equal(r404.status, 404)
 
-    // Kick & Device DELETE enforcement
-    const kick401 = await fetch(`${base}${API_PATHS.ACCOUNT_KICK}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ targetClientId: 'alice-1' }),
-    })
-    assert.equal(kick401.status, 401)
+      const regA = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountId: '777000111', nickname: 'Alice', password: 'alice-password', mode: 'register' }),
+      })
+      assert.equal(regA.status, 200)
+      const dataA = await regA.json()
+      assert.ok(dataA.account?.token?.includes('.'))
 
-    const kick403 = await fetch(`${base}${API_PATHS.ACCOUNT_KICK}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Account-Token': dataB.account.token },
-      body: JSON.stringify({ targetClientId: 'alice-1' }),
-    })
-    assert.equal(kick403.status, 403)
+      const regB = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountId: '777000222', nickname: 'Bob', password: 'bob-password', mode: 'register' }),
+      })
+      assert.equal(regB.status, 200)
+      const dataB = await regB.json()
 
-    const del401 = await fetch(`${base}${API_PATHS.ACCOUNT_DEVICE}`, {
-      method: 'DELETE',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ clientId: 'alice-1' }),
-    })
-    assert.equal(del401.status, 401)
+      const r409 = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountId: '777000111', password: 'alice-password', mode: 'register' }),
+      })
+      assert.equal(r409.status, 409)
 
-    const kick200 = await fetch(`${base}${API_PATHS.ACCOUNT_KICK}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Account-Token': dataA.account.token },
-      body: JSON.stringify({ targetClientId: 'alice-1' }),
-    })
-    assert.equal(kick200.status, 200)
+      const r401 = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountId: '777000111', password: 'wrong', mode: 'login' }),
+      })
+      assert.equal(r401.status, 401)
+
+      const verOk = await fetch(`${base}${API_PATHS.AUTH_VERIFY}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Account-Token': dataA.account.token },
+        body: JSON.stringify({}),
+      })
+      assert.equal(verOk.status, 200)
+
+      const verBad = await fetch(`${base}${API_PATHS.AUTH_VERIFY}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Account-Token': `${dataA.account.token}x` },
+        body: JSON.stringify({}),
+      })
+      assert.equal(verBad.status, 401)
+
+      // Email & Phone registration / normalization / duplicate / login / verify parity
+      const badEmailRes = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: 'not-an-email', registerType: 'email', password: 'password123', mode: 'register' }),
+      })
+      assert.equal(badEmailRes.status, 400)
+
+      const regEmailRes = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          identifier: 'DevUser@Example.COM',
+          registerType: 'email',
+          nickname: '邮箱用户',
+          password: 'password123',
+          mode: 'register',
+        }),
+      })
+      assert.equal(regEmailRes.status, 200)
+      const regEmailData = await regEmailRes.json()
+      assert.match(String(regEmailData.account?.accountId || ''), /^\d{9}$/)
+      assert.equal(regEmailData.account?.email, 'devuser@example.com')
+      assert.ok(regEmailData.account?.token?.includes('.'))
+
+      const dupEmailRes = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: 'devuser@example.com', registerType: 'email', password: 'password123', mode: 'register' }),
+      })
+      assert.equal(dupEmailRes.status, 409)
+
+      const loginEmailUpperRes = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: 'DEVUSER@EXAMPLE.COM', password: 'password123', mode: 'login' }),
+      })
+      assert.equal(loginEmailUpperRes.status, 200)
+      const loginEmailUpperData = await loginEmailUpperRes.json()
+      assert.equal(loginEmailUpperData.account?.accountId, regEmailData.account?.accountId)
+
+      const badPhoneRes = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: '12345', registerType: 'phone', password: 'password123', mode: 'register' }),
+      })
+      assert.equal(badPhoneRes.status, 400)
+
+      const regPhoneRes = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          identifier: '+86 138-0013-8000',
+          registerType: 'phone',
+          nickname: '手机同学',
+          password: 'password123',
+          mode: 'register',
+        }),
+      })
+      assert.equal(regPhoneRes.status, 200)
+      const regPhoneData = await regPhoneRes.json()
+      assert.match(String(regPhoneData.account?.accountId || ''), /^\d{9}$/)
+      assert.equal(regPhoneData.account?.phone, '138****8000')
+
+      const dupPhoneRes = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: '13800138000', registerType: 'phone', password: 'password123', mode: 'register' }),
+      })
+      assert.equal(dupPhoneRes.status, 409)
+
+      const loginPhoneRes = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: '138 0013 8000', password: 'password123', mode: 'login' }),
+      })
+      assert.equal(loginPhoneRes.status, 200)
+      const loginPhoneData = await loginPhoneRes.json()
+      assert.equal(loginPhoneData.account?.accountId, regPhoneData.account?.accountId)
+
+      const verPhoneRes = await fetch(`${base}${API_PATHS.AUTH_VERIFY}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Account-Token': loginPhoneData.account.token },
+        body: JSON.stringify({}),
+      })
+      assert.equal(verPhoneRes.status, 200)
+      const verPhoneData = await verPhoneRes.json()
+      assert.equal(verPhoneData.account?.phone, '138****8000')
+
+      // WS register spoofing protection & valid HMAC binding
+      const spoof = await openWs(wsBase)
+      spoof.ws.send(
+        JSON.stringify({
+          type: WS_TYPES.REGISTER,
+          clientId: 'spoof-1',
+          codeId: '100200300',
+          name: 'Spoof',
+          accountId: '777000111',
+          accountToken: 'bad.sig',
+        })
+      )
+      await sleep(150)
+      assert.equal(spoof.messages.find((m) => m.type === WS_TYPES.REGISTERED)?.peer?.accountId, '')
+      assert.equal(spoof.messages.find((m) => m.type === WS_TYPES.AUTH_REQUIRED)?.code, ERROR_CODES.INVALID_ACCOUNT_TOKEN)
+
+      const alice = await openWs(wsBase)
+      alice.ws.send(
+        JSON.stringify({
+          type: WS_TYPES.REGISTER,
+          clientId: 'alice-1',
+          codeId: '100200301',
+          name: 'AliceMac',
+          accountId: '777000111',
+          accountToken: dataA.account.token,
+        })
+      )
+      await sleep(150)
+      assert.equal(alice.messages.find((m) => m.type === WS_TYPES.REGISTERED)?.peer?.accountId, '777000111')
+
+      // Kick & Device DELETE enforcement
+      const kick401 = await fetch(`${base}${API_PATHS.ACCOUNT_KICK}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetClientId: 'alice-1' }),
+      })
+      assert.equal(kick401.status, 401)
+
+      const kick403 = await fetch(`${base}${API_PATHS.ACCOUNT_KICK}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Account-Token': dataB.account.token },
+        body: JSON.stringify({ targetClientId: 'alice-1' }),
+      })
+      assert.equal(kick403.status, 403)
+
+      const del401 = await fetch(`${base}${API_PATHS.ACCOUNT_DEVICE}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clientId: 'alice-1' }),
+      })
+      assert.equal(del401.status, 401)
+
+      const kick200 = await fetch(`${base}${API_PATHS.ACCOUNT_KICK}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Account-Token': dataA.account.token },
+        body: JSON.stringify({ targetClientId: 'alice-1' }),
+      })
+      assert.equal(kick200.status, 200)
+      spoof.ws.close()
+      alice.ws.close()
+    } else {
+      assert.equal(healthRes.edition, 'community')
+      const r501 = await fetch(`${base}${API_PATHS.AUTH_LOGIN}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: 'community@example.com', password: 'password123', mode: 'login' }),
+      })
+      assert.equal(r501.status, 501)
+      const j501 = await r501.json()
+      assert.equal(j501.code, 'COMMUNITY_EDITION')
+
+      const peer = await openWs(wsBase)
+      peer.ws.send(
+        JSON.stringify({
+          type: WS_TYPES.REGISTER,
+          clientId: 'community-1',
+          codeId: '200300400',
+          name: 'CommunityMac',
+        })
+      )
+      await sleep(150)
+      const regMsg = peer.messages.find((m) => m.type === WS_TYPES.REGISTERED)
+      assert.equal(regMsg?.peer?.codeId, '200300400')
+      const devList = await (await fetch(`${base}${API_PATHS.DEVICE_LIST}`)).json()
+      assert.equal(devList.devices?.some((d) => d.clientId === 'community-1'), true)
+      peer.ws.close()
+    }
 
     // Binary tunnel /api/v1/tunnel-ws must forward raw binary without any JSON welcome frame
     const tunHost = await openWs(`${wsBase}${API_PATHS.TUNNEL_WS}?tunnelId=tun_contract_1&role=host`)
@@ -419,8 +452,6 @@ async function testModularServerContracts(tempHome) {
     assert.equal(tunHost.messages[0].binary, true)
     assert.deepEqual(tunHost.messages[0].buf, sample)
 
-    spoof.ws.close()
-    alice.ws.close()
     tunHost.ws.close()
     tunCtrl.ws.close()
     console.log('[PASS] 3. Modular server HTTP/WS auth, kick/device enforcement & zero-welcome binary tunnel')

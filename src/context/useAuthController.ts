@@ -85,6 +85,9 @@ export function useAuthController({
       signalingToken: settingsRef.current.signalingToken,
       accountToken: tok,
     }).then((res) => {
+      if (res.status === 501) {
+        return
+      }
       if (res.status === 401) {
         markAuthExpired('verify_401')
         const latest = settingsRef.current.account || curAcc

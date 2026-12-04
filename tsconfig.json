@@ -15,7 +15,10 @@
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true,
-    "noUncheckedSideEffectImports": true
+    "noUncheckedSideEffectImports": true,
+    "paths": {
+      "@commercial/account-capsule": ["./src/components/layout/CommunityEditionBadge.tsx"]
+    }
   },
   "include": ["src"]
 }

@@ -20,7 +20,6 @@ import { evaluateStreamerPolicy } from '../shared/streamerPolicy.mjs'
 import { testProxy } from '../runtime/subsystems/proxyManager.mjs'
 import { sendWakeOnLan } from '../runtime/subsystems/wolSender.mjs'
 import { RoomManager } from './roomManager.mjs'
-import { createAuthService } from './modules/authService.mjs'
 import { createRelayPoolService } from './modules/relayPoolService.mjs'
 import { createUpdateService } from './modules/updateService.mjs'
 import { createTunnelRelay } from './modules/tunnelRelay.mjs'
@@ -150,23 +149,24 @@ function sendHttpJson(res, status, payload) {
 
 let broadcastPeers = () => {}
 
-const authService = createAuthService({
-  peersByClientId,
-  authToken: AUTH_TOKEN,
-  sendJson,
-  sendHttpJson,
-  readBodyJson,
-  onPeersUpdated: () => broadcastPeers(),
+const relayPool = createRelayPoolService(process.env)
+const commercialExt = await loadCommercialExtension({
+  authDeps: {
+    peersByClientId,
+    authToken: AUTH_TOKEN,
+    sendJson,
+    sendHttpJson,
+    readBodyJson,
+    onPeersUpdated: () => broadcastPeers(),
+  },
 })
+const authService = commercialExt.authService
 
 const updateService = createUpdateService({
   authToken: AUTH_TOKEN,
   readBodyJson,
   sendHttpJson,
 })
-
-const relayPool = createRelayPoolService(process.env)
-const commercialExt = await loadCommercialExtension()
 
 broadcastPeers = () => {
   const list = Array.from(peersByClientId.values())
@@ -343,9 +343,10 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         service: 'easyremote-signaling',
         edition: commercialExt.edition,
+        authEnabled: Boolean(commercialExt.authEnabled),
         version: APP_VERSION,
         turnEnabled: relayPool.hasAnyTurn(),
-        authMode: 'account',
+        authMode: commercialExt.authEnabled ? 'account' : AUTH_TOKEN ? 'token' : 'open',
         authenticated: false,
       })
     }
@@ -353,13 +354,14 @@ const server = http.createServer(async (req, res) => {
       ok: true,
       service: 'easyremote-signaling',
       edition: commercialExt.edition,
+      authEnabled: Boolean(commercialExt.authEnabled),
       version: APP_VERSION,
       port: PORT,
       clients: peersByClientId.size,
       secondScreenSessions: secondScreenHub.secondScreenSessions.size,
       lanIps: getLanIps(),
       turnEnabled: relayPool.hasAnyTurn(),
-      authMode: 'account',
+      authMode: commercialExt.authEnabled ? 'account' : AUTH_TOKEN ? 'token' : 'open',
       authenticated: true,
       database: authService.getDbStats?.() || null,
       rooms: roomManager.getSummary(),

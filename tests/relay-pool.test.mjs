@@ -166,22 +166,47 @@ await testCustomRelayImportAndEncryptedStorage()
 async function testDecoupledCommercialExtensionHook() {
   const { loadCommercialExtension } = await import('../server/modules/commercialExtension.mjs')
 
-  // Missing private module -> community mode (no crash, no broken imports)
+  // Missing private module -> community mode (no crash, no broken imports, 501 auth adapter)
   const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'polaris-community-test-'))
   try {
-    const community = await loadCommercialExtension({ rootDir: emptyDir })
+    let sentStatus = 0
+    let sentBody = null
+    const community = await loadCommercialExtension({
+      rootDir: emptyDir,
+      authDeps: {
+        sendHttpJson: (_res, status, payload) => {
+          sentStatus = status
+          sentBody = payload
+        },
+      },
+    })
     assert.equal(community.enabled, false)
     assert.equal(community.edition, 'community')
+    assert.equal(community.authEnabled, false)
     assert.equal(await community.handleHttpRoutes({}, {}, '/api/v1/commercial/status'), false)
+    assert.equal(await community.authService.handleAuthHttpRoutes({}, {}, '/api/v1/auth/login'), true)
+    assert.equal(sentStatus, 501)
+    assert.equal(sentBody?.code, 'COMMUNITY_EDITION')
   } finally {
     fs.rmSync(emptyDir, { recursive: true, force: true })
   }
 
-  // Private directory present in local workspace -> commercial mode loads dynamically
+  // Private directory present in local workspace -> commercial mode loads dynamically with authService
   if (fs.existsSync(path.join(process.cwd(), 'private', 'commercial', 'index.mjs'))) {
-    const commercial = await loadCommercialExtension({ rootDir: process.cwd() })
+    const commercial = await loadCommercialExtension({
+      rootDir: process.cwd(),
+      authDeps: {
+        peersByClientId: new Map(),
+        authToken: 'test',
+        sendJson: () => {},
+        sendHttpJson: () => {},
+        readBodyJson: async () => ({}),
+        onPeersUpdated: () => {},
+      },
+    })
     assert.equal(commercial.enabled, true)
     assert.equal(commercial.edition, 'commercial')
+    assert.equal(commercial.authEnabled, true)
   }
 
   console.log('[PASS] Relay 4. Decoupled commercial extension fallback (community vs private)')

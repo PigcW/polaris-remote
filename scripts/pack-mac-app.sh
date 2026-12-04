@@ -53,6 +53,11 @@ for item in package.json dist electron runtime server shared config; do
   fi
 done
 
+if [ -d "$ROOT_DIR/private/commercial" ]; then
+  mkdir -p "$RESOURCES_APP/private"
+  ditto "$ROOT_DIR/private/commercial" "$RESOURCES_APP/private/commercial"
+fi
+
 if [ -n "${POLARIS_UPDATE_PUBKEY_HEX:-}" ] || [ -n "${POLARIS_TEAM_ID:-}" ] || [ -n "${POLARIS_ENDPOINT:-}" ]; then
   mkdir -p "$RESOURCES_APP/config"
   node -e '

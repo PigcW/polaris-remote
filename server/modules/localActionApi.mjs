@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { API_PATHS, ERROR_CODES, WS_TYPES } from '../../shared/protocol.mjs'
 import { DEFAULT_DISCOVERY_PORT, DEFAULT_SIGNALING_PORT } from '../../shared/endpoints.mjs'
-import { safeTokenEquals } from './authService.mjs'
+import { safeTokenEquals } from './tokenUtils.mjs'
 
 function ensureLocalActionToken() {
   const envTok = String(process.env.EASYREMOTE_LOCAL_ACTION_TOKEN || '').trim()

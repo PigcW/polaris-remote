@@ -13,7 +13,7 @@ import {
   signUpdateManifest,
   verifyUpdateManifest,
 } from '../shared/updateManifest.mjs'
-import { createAuthService } from '../server/modules/authService.mjs'
+import { loadCommercialExtension } from '../server/modules/commercialExtension.mjs'
 import { createUpdateService } from '../server/modules/updateService.mjs'
 
 const require = createRequire(import.meta.url)
@@ -155,14 +155,17 @@ async function testServerManifestEndpointsAndClientRangeResume() {
     })
 
   const peersByClientId = new Map()
-  const authService = createAuthService({
-    peersByClientId,
-    authToken: adminToken,
-    sendJson: () => {},
-    sendHttpJson,
-    readBodyJson,
-    onPeersUpdated: () => {},
+  const commercialExt = await loadCommercialExtension({
+    authDeps: {
+      peersByClientId,
+      authToken: adminToken,
+      sendJson: () => {},
+      sendHttpJson,
+      readBodyJson,
+      onPeersUpdated: () => {},
+    },
   })
+  const authService = commercialExt.authService
   const updateService = createUpdateService({
     authToken: adminToken,
     readBodyJson,
@@ -211,20 +214,23 @@ async function testServerManifestEndpointsAndClientRangeResume() {
   const baseUrl = `http://127.0.0.1:${port}`
 
   try {
-    // Register normal account to ensure account token cannot publish manifests
-    const regRes = await fetch(`${baseUrl}${API_PATHS.AUTH_LOGIN}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        mode: 'register',
-        identifier: 'update_tester@example.com',
-        password: 'password123',
-        nickname: 'Tester',
-      }),
-    })
-    const regJson = await regRes.json()
-    assert.equal(regRes.status, 200)
-    const userAccountToken = regJson.account.token
+    let userAccountToken = 'non-admin-user-token'
+    if (commercialExt.authEnabled) {
+      // Register normal account to ensure account token cannot publish manifests
+      const regRes = await fetch(`${baseUrl}${API_PATHS.AUTH_LOGIN}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'register',
+          identifier: 'update_tester@example.com',
+          password: 'password123',
+          nickname: 'Tester',
+        }),
+      })
+      const regJson = await regRes.json()
+      assert.equal(regRes.status, 200)
+      userAccountToken = regJson.account.token
+    }
 
     // Initial GET -> 404 no-manifest
     const initManifestRes = await fetch(`${baseUrl}${API_PATHS.UPDATE_MANIFEST}`)
