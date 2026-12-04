@@ -11,6 +11,7 @@ import {
   isValidVersion,
   verifyUpdateManifest,
 } from '../shared/updateManifest.mjs'
+import { buildPublicObjectUrl, putObjectFile, resolveOssConfig } from '../shared/ossClient.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '..')
@@ -246,11 +247,21 @@ async function main() {
   const ecsHost = String(flags['ecs-host'] || process.env.POLARIS_ECS_HOST || '').trim()
   const endpoint = String(flags.endpoint || process.env.POLARIS_ENDPOINT || '').replace(/\/+$/, '')
   const remoteDir = String(flags['remote-dir'] || '~/easyremote-build').trim()
+  const storageFlag = String(flags.storage || process.env.POLARIS_RELEASE_STORAGE || 'auto')
+    .trim()
+    .toLowerCase()
+  const ossCfg = resolveOssConfig(process.env, { preferPublic: true })
+  const useOss = storageFlag === 'oss' || (storageFlag === 'auto' && ossCfg.configured)
   const executeLive = Boolean(flags.yes)
 
-  if (!buildHost || !ecsHost || !endpoint) {
+  if (storageFlag === 'oss' && !ossCfg.configured) {
     throw new Error(
-      'Missing release target config: set POLARIS_BUILD_HOST, POLARIS_ECS_HOST, and POLARIS_ENDPOINT (or ~/.polaris-release/release.env or --build-host/--ecs-host/--endpoint)'
+      'Missing OSS release config: set POLARIS_OSS_BUCKET, POLARIS_OSS_REGION, POLARIS_OSS_ACCESS_KEY_ID, POLARIS_OSS_ACCESS_KEY_SECRET'
+    )
+  }
+  if (!buildHost || !endpoint || (!useOss && !ecsHost)) {
+    throw new Error(
+      'Missing release target config: set POLARIS_BUILD_HOST, POLARIS_ENDPOINT, and either POLARIS_OSS_* or POLARIS_ECS_HOST (via ~/.polaris-release/release.env or CLI flags)'
     )
   }
   if (!isValidVersion(version) || !isValidVersion(minSupported)) {
@@ -275,7 +286,11 @@ async function main() {
   const dmgName = `Polaris-${version}.dmg`
   const zipName = `Polaris-macOS-arm64.zip`
   const dmgAliasName = `Polaris-macOS-arm64.dmg`
-  const downloadUrl = `${endpoint}/downloads/${dmgName}`
+  const dmgOssKey = `${ossCfg.releasePrefix}${dmgName}`
+  const dmgAliasOssKey = `${ossCfg.releasePrefix}${dmgAliasName}`
+  const zipOssKey = `${ossCfg.releasePrefix}${zipName}`
+  const downloadUrl = useOss ? buildPublicObjectUrl(ossCfg, dmgOssKey) : `${endpoint}/downloads/${dmgName}`
+  const aliasUrl = useOss ? buildPublicObjectUrl(ossCfg, dmgAliasOssKey) : `${endpoint}/downloads/${dmgAliasName}`
   const localDistApp = path.join(REPO_ROOT, 'dist-app')
   const localDmgPath = path.join(localDistApp, dmgName)
   const localZipPath = path.join(localDistApp, zipName)
@@ -283,13 +298,22 @@ async function main() {
 
   const summary = {
     mode: executeLive ? 'LIVE_EXECUTE' : 'DRY_RUN',
+    storage: useOss ? 'oss' : 'ecs',
     version,
     minSupported,
     notes,
     endpoint,
     downloadUrl,
+    aliasUrl,
+    ...(useOss
+      ? {
+          ossBucket: ossCfg.bucket,
+          ossRegion: ossCfg.region || ossCfg.endpointOverride,
+          releasePrefix: ossCfg.releasePrefix,
+        }
+      : {}),
     buildHost,
-    ecsHost,
+    ecsHost: ecsHost || null,
     keyPath,
     embeddedPubkeyHex: embeddedPub,
     steps: [
@@ -297,7 +321,9 @@ async function main() {
       `2. Aqua GUI LaunchAgent on ${buildHost}: pack Polaris.app + codesign + Apple notarize + ULMO DMG (${dmgName}) + codesign/notarize/staple DMG`,
       `3. Pull ${dmgName} & ${zipName} to local dist-app/ and verify SHA-256 + spctl`,
       `4. Sign Ed25519 update manifest -> ${manifestOutPath}`,
-      `5. Upload ${dmgName}, ${dmgAliasName}, ${zipName} to ${ecsHost}:/opt/easyremote/downloads/ via ${buildHost}`,
+      useOss
+        ? `5. Stream-upload ${dmgName}, ${dmgAliasName}, ${zipName} -> Aliyun OSS (${ossCfg.bucket}/${ossCfg.releasePrefix})`
+        : `5. Upload ${dmgName}, ${dmgAliasName}, ${zipName} to ${ecsHost}:/opt/easyremote/downloads/ via ${buildHost}`,
       `6. POST ${endpoint}/api/v1/admin/update/publish and verify HTTP 200 + Range 206 + Ed25519 signature`,
     ],
   }
@@ -374,18 +400,47 @@ async function main() {
     manifestOutPath,
   ])
 
-  console.log(`[ship-release] 5/6 Uploading artifacts to ECS ${ecsHost}...`)
-  runOrThrow('ssh', [
-    '-o',
-    'BatchMode=yes',
-    buildHost,
-    `scp ${shQuote(`${absRemoteDir}/dist-app/${dmgName}`)} ${shQuote(`${ecsHost}:/opt/easyremote/downloads/${dmgName}`)} && scp ${shQuote(`${absRemoteDir}/dist-app/${zipName}`)} ${shQuote(`${ecsHost}:/opt/easyremote/downloads/${zipName}`)} && ssh ${shQuote(ecsHost)} ${shQuote(`cd /opt/easyremote/downloads && chmod 644 ${dmgName} ${zipName} && ln -sf ${dmgName} ${dmgAliasName}`)}`,
-  ])
+  if (useOss) {
+    console.log(`[ship-release] 5/6 Streaming artifacts directly to Aliyun OSS (${ossCfg.bucket}/${ossCfg.releasePrefix})...`)
+    const artifactAcl = ossCfg.objectAcl || ''
+    await putObjectFile(ossCfg, {
+      key: dmgOssKey,
+      filePath: localDmgPath,
+      contentType: 'application/x-apple-diskimage',
+      contentDisposition: `attachment; filename="${dmgName}"`,
+      cacheControl: 'no-cache',
+      acl: artifactAcl,
+    })
+    await putObjectFile(ossCfg, {
+      key: dmgAliasOssKey,
+      filePath: localDmgPath,
+      contentType: 'application/x-apple-diskimage',
+      contentDisposition: `attachment; filename="${dmgAliasName}"`,
+      cacheControl: 'no-cache',
+      acl: artifactAcl,
+    })
+    await putObjectFile(ossCfg, {
+      key: zipOssKey,
+      filePath: localZipPath,
+      contentType: 'application/zip',
+      contentDisposition: `attachment; filename="${zipName}"`,
+      cacheControl: 'no-cache',
+      acl: artifactAcl,
+    })
+  } else {
+    console.log(`[ship-release] 5/6 Uploading artifacts to ECS ${ecsHost}...`)
+    runOrThrow('ssh', [
+      '-o',
+      'BatchMode=yes',
+      buildHost,
+      `scp ${shQuote(`${absRemoteDir}/dist-app/${dmgName}`)} ${shQuote(`${ecsHost}:/opt/easyremote/downloads/${dmgName}`)} && scp ${shQuote(`${absRemoteDir}/dist-app/${zipName}`)} ${shQuote(`${ecsHost}:/opt/easyremote/downloads/${zipName}`)} && ssh ${shQuote(ecsHost)} ${shQuote(`cd /opt/easyremote/downloads && chmod 644 ${dmgName} ${zipName} && ln -sf ${dmgName} ${dmgAliasName}`)}`,
+    ])
+  }
 
   console.log(`[ship-release] 6/6 Publishing signed manifest & running live verification...`)
   const adminToken =
     String(flags.token || process.env.POLARIS_ADMIN_TOKEN || process.env.EASYREMOTE_AUTH_TOKEN || '').trim() ||
-    readEcsAdminToken(buildHost, ecsHost)
+    (ecsHost ? readEcsAdminToken(buildHost, ecsHost) : '')
   if (!adminToken) {
     throw new Error('Could not resolve EASYREMOTE_AUTH_TOKEN from env or ECS .env')
   }
@@ -421,9 +476,10 @@ async function main() {
     JSON.stringify(
       {
         ok: true,
+        storage: useOss ? 'oss' : 'ecs',
         released: version,
         dmgUrl: downloadUrl,
-        aliasUrl: `${endpoint}/downloads/${dmgAliasName}`,
+        aliasUrl,
         dmgSha256: localSha,
         rangeStatus: rangeRes.status,
       },

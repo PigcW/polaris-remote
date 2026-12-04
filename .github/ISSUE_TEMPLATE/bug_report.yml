@@ -1,0 +1,60 @@
+name: Bug 反馈 / Bug Report
+description: 反馈连接异常、音视频花屏卡顿、输入映射或打包更新问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题！请尽量提供版本与传输路径信息，提交日志前请务必脱敏 Token、公网 IP 与域名凭据。
+
+  - type: input
+    id: version
+    attributes:
+      label: 应用版本 / App Version
+      description: 可在「设置 → 关于」或标题栏查看（例如 v1.0.2）
+      placeholder: v1.0.2
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 运行环境 / Environment
+      options:
+        - macOS Electron 桌面端 (Apple Silicon)
+        - macOS Electron 桌面端 (Intel)
+        - Web 浏览器端
+        - 自建 Docker / Cloudflare Edge 服务端
+    validations:
+      required: true
+
+  - type: dropdown
+    id: transport
+    attributes:
+      label: 连接传输路径 / Transport Path
+      options:
+        - 局域网 / IPv6 / Tailscale P2P 直连
+        - Cloudflare Realtime / 自建 Coturn TURN 中继
+        - WebSocket TCP 应急中转
+        - 无线副屏 / 远程 Chrome / 二进制隧道
+        - 不确定 / 未建立连接
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤 / Description & Steps to Reproduce
+      placeholder: |
+        1. 主控端与被控端网络环境...
+        2. 执行的操作...
+        3. 预期表现 vs 实际表现...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志或截图 / Sanitized Logs or Screenshots
+      description: 注意先移除任何 Token、密钥或真实账户信息

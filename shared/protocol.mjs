@@ -166,7 +166,7 @@ export function buildLocalAbilityMap({
   hasTmux = false,
 } = {}) {
   return {
-    version: '1.0.1',
+    version: '1.0.2',
     platform,
     runtime: isElectron ? 'electron' : 'web',
     channels: Object.values(DATA_CHANNELS),

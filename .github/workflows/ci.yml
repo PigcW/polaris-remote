@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-contracts:
+    name: Build & Contract Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck and build UI bundle
+        run: npm run build
+
+      - name: Run contract & regression suite
+        run: npm run test:contracts
+
+  cloudflare-edge-typecheck:
+    name: Cloudflare Edge Worker Typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Worker dependencies
+        working-directory: deploy/cloudflare-edge
+        run: npm install --no-audit --no-fund
+
+      - name: Run Worker typecheck
+        working-directory: deploy/cloudflare-edge
+        run: npm run typecheck

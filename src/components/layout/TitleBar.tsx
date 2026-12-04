@@ -71,7 +71,7 @@ export const TitleBar: React.FC = () => {
           </span>
         )}
         <span className="font-metric truncate text-[10.5px] font-medium tracking-[0.04em] text-[var(--er-text-3)]">
-          v{updateState?.currentVersion || '1.0.1'}
+          v{updateState?.currentVersion || '1.0.2'}
         </span>
         {(hasReadyUpdate || hasAvailableUpdate) && (
           <button
