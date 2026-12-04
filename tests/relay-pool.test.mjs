@@ -187,26 +187,48 @@ async function testDecoupledCommercialExtensionHook() {
     assert.equal(await community.authService.handleAuthHttpRoutes({}, {}, '/api/v1/auth/login'), true)
     assert.equal(sentStatus, 501)
     assert.equal(sentBody?.code, 'COMMUNITY_EDITION')
+
+    // Explicit commercial edition must fail loudly when private module is absent
+    await assert.rejects(
+      () =>
+        loadCommercialExtension({
+          rootDir: emptyDir,
+          edition: 'commercial',
+          authDeps: { sendHttpJson: () => {} },
+        }),
+      /Commercial edition requested/
+    )
   } finally {
     fs.rmSync(emptyDir, { recursive: true, force: true })
   }
 
   // Private directory present in local workspace -> commercial mode loads dynamically with authService
   if (fs.existsSync(path.join(process.cwd(), 'private', 'commercial', 'index.mjs'))) {
+    const authDeps = {
+      peersByClientId: new Map(),
+      authToken: 'test',
+      sendJson: () => {},
+      sendHttpJson: () => {},
+      readBodyJson: async () => ({}),
+      onPeersUpdated: () => {},
+    }
     const commercial = await loadCommercialExtension({
       rootDir: process.cwd(),
-      authDeps: {
-        peersByClientId: new Map(),
-        authToken: 'test',
-        sendJson: () => {},
-        sendHttpJson: () => {},
-        readBodyJson: async () => ({}),
-        onPeersUpdated: () => {},
-      },
+      authDeps,
     })
     assert.equal(commercial.enabled, true)
     assert.equal(commercial.edition, 'commercial')
     assert.equal(commercial.authEnabled, true)
+
+    // Explicit community edition must ignore private/commercial even when present locally
+    const forcedCommunity = await loadCommercialExtension({
+      rootDir: process.cwd(),
+      edition: 'community',
+      authDeps,
+    })
+    assert.equal(forcedCommunity.enabled, false)
+    assert.equal(forcedCommunity.edition, 'community')
+    assert.equal(forcedCommunity.authEnabled, false)
   }
 
   console.log('[PASS] Relay 4. Decoupled commercial extension fallback (community vs private)')

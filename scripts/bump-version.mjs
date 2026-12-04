@@ -149,6 +149,20 @@ function main() {
     changed
   )
 
+  for (const readmeFile of ['README.md', 'README.en.md']) {
+    replaceInFile(
+      readmeFile,
+      (s) =>
+        s
+          .split(`release-v${current}`)
+          .join(`release-v${next}`)
+          .split(`Version v${current}`)
+          .join(`Version v${next}`),
+      dryRun,
+      changed
+    )
+  }
+
   console.log(
     JSON.stringify(
       {

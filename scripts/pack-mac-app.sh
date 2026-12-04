@@ -24,6 +24,33 @@ APP_BUNDLE="$OUT_DIR/Polaris.app"
 ZIP_BUNDLE="$OUT_DIR/Polaris-macOS-arm64.zip"
 RESOURCES_APP="$APP_BUNDLE/Contents/Resources/app"
 DEFAULT_CLOUD_SIGNAL="${VITE_DEFAULT_SIGNALING_URL:-ws://localhost:9446}"
+REQUESTED_EDITION="$(printf '%s' "${POLARIS_EDITION:-auto}" | tr '[:upper:]' '[:lower:]')"
+
+case "$REQUESTED_EDITION" in
+  ""|auto)
+    if [ -d "$ROOT_DIR/private/commercial" ]; then
+      RESOLVED_EDITION="commercial"
+    else
+      RESOLVED_EDITION="community"
+    fi
+    ;;
+  commercial)
+    if [ ! -d "$ROOT_DIR/private/commercial" ]; then
+      echo "错误：已指定 POLARIS_EDITION=commercial，但未找到 $ROOT_DIR/private/commercial"
+      exit 1
+    fi
+    RESOLVED_EDITION="commercial"
+    ;;
+  community)
+    RESOLVED_EDITION="community"
+    ;;
+  *)
+    echo "错误：无效的 POLARIS_EDITION='$REQUESTED_EDITION'（可选: community | commercial | auto）"
+    exit 1
+    ;;
+esac
+
+echo "构建版本模式: $RESOLVED_EDITION"
 
 if [ ! -f "$ELECTRON_APP/Contents/Info.plist" ] || [ ! -d "$ELECTRON_APP/Contents/Frameworks" ] || [ ! -x "$ELECTRON_APP/Contents/MacOS/Electron" ]; then
   echo "Electron.app 不完整或未下载：$ELECTRON_APP"
@@ -33,7 +60,8 @@ fi
 echo "1) 构建原生媒体与输入辅助二进制..."
 npm run build:native
 
-echo "2) 构建前端生产包 (默认云端信令: $DEFAULT_CLOUD_SIGNAL)..."
+echo "2) 构建前端生产包 (版本: $RESOLVED_EDITION · 默认云端信令: $DEFAULT_CLOUD_SIGNAL)..."
+POLARIS_EDITION="$RESOLVED_EDITION" \
 VITE_DEFAULT_SIGNALING_URL="$DEFAULT_CLOUD_SIGNAL" \
 VITE_ALIYUN_SIGNALING_URL="${VITE_ALIYUN_SIGNALING_URL:-}" \
 VITE_TURN_URL="${VITE_TURN_URL:-}" \
@@ -53,7 +81,7 @@ for item in package.json dist electron runtime server shared config; do
   fi
 done
 
-if [ -d "$ROOT_DIR/private/commercial" ]; then
+if [ "$RESOLVED_EDITION" = "commercial" ] && [ -d "$ROOT_DIR/private/commercial" ]; then
   mkdir -p "$RESOURCES_APP/private"
   ditto "$ROOT_DIR/private/commercial" "$RESOURCES_APP/private/commercial"
 fi

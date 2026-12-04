@@ -117,7 +117,7 @@ function readEcsAdminToken(buildHost, ecsHost) {
  * Runs build + codesign + Apple notarization + DMG packaging inside the macOS build host's active Aqua GUI session
  * via `launchctl bootstrap gui/$UID` so Developer ID keychain access succeeds without SSH errSecInternalComponent.
  */
-function runBuildAndSignOnBuildHostAqua({ buildHost, remoteDir, version, zipName, dmgName }) {
+function runBuildAndSignOnBuildHostAqua({ buildHost, remoteDir, version, zipName, dmgName, edition }) {
   const tag = `${version.replace(/\./g, '-')}-${Date.now()}`
   const label = `com.polaris.ship.${tag}`
   const runnerScript = `/tmp/polaris-ship-${tag}.sh`
@@ -150,7 +150,7 @@ function runBuildAndSignOnBuildHostAqua({ buildHost, remoteDir, version, zipName
     '      node node_modules/electron/install.js',
     '    fi',
     '  fi',
-    '  bash scripts/pack-mac-app.sh',
+    `  POLARIS_EDITION=${shQuote(edition)} bash scripts/pack-mac-app.sh`,
     `  bash scripts/sign-notarize-mac.sh "dist-app/Polaris.app" "scripts/entitlements.mac.plist" "dist-app/${zipName}" "dist-app/${dmgName}"`,
     ')',
     'RC=$?',
@@ -238,6 +238,18 @@ async function main() {
   loadPrivateReleaseEnv()
   const flags = parseFlags(process.argv.slice(2))
   const version = String(flags.version || PKG.version || '').trim()
+  const hasPrivateCommercial = fs.existsSync(path.join(REPO_ROOT, 'private', 'commercial', 'index.mjs'))
+  const rawEdition = String(flags.edition || process.env.POLARIS_EDITION || '')
+    .trim()
+    .toLowerCase()
+  const releaseEdition =
+    !rawEdition || rawEdition === 'auto' ? (hasPrivateCommercial ? 'commercial' : 'community') : rawEdition
+  if (!['community', 'commercial'].includes(releaseEdition)) {
+    throw new Error(`Invalid release edition: ${releaseEdition} (expected community|commercial)`)
+  }
+  if (releaseEdition === 'commercial' && !hasPrivateCommercial) {
+    throw new Error('Commercial release requested, but private/commercial/index.mjs is missing')
+  }
   const minSupported = String(flags['min-supported'] || '1.0.0').trim()
   const notes = String(flags.notes || `北极星 Polaris v${version} 正式签名版`).trim()
   const keyPath = path.resolve(
@@ -298,6 +310,7 @@ async function main() {
 
   const summary = {
     mode: executeLive ? 'LIVE_EXECUTE' : 'DRY_RUN',
+    edition: releaseEdition,
     storage: useOss ? 'oss' : 'ecs',
     version,
     minSupported,
@@ -360,8 +373,15 @@ async function main() {
     `${buildHost}:${absRemoteDir}/`,
   ])
 
-  console.log(`[ship-release] 2/6 Building & notarizing on ${buildHost}...`)
-  runBuildAndSignOnBuildHostAqua({ buildHost, remoteDir: absRemoteDir, version, zipName, dmgName })
+  console.log(`[ship-release] 2/6 Building & notarizing (${releaseEdition}) on ${buildHost}...`)
+  runBuildAndSignOnBuildHostAqua({
+    buildHost,
+    remoteDir: absRemoteDir,
+    version,
+    zipName,
+    dmgName,
+    edition: releaseEdition,
+  })
 
   console.log('[ship-release] 3/6 Pulling notarized DMG/ZIP and verifying locally...')
   fs.mkdirSync(localDistApp, { recursive: true })
@@ -459,6 +479,17 @@ async function main() {
     { env: { EASYREMOTE_AUTH_TOKEN: adminToken } }
   )
 
+  const healthRes = await fetch(`${endpoint}/health`)
+  if (!healthRes.ok) {
+    throw new Error(`Live server /health check failed: ${healthRes.status}`)
+  }
+  const healthJson = await healthRes.json()
+  if (releaseEdition === 'commercial' && !(healthJson?.edition === 'commercial' && healthJson?.authEnabled === true)) {
+    throw new Error(
+      `Live server edition mismatch: expected commercial with authEnabled=true, got edition=${healthJson?.edition} authEnabled=${healthJson?.authEnabled}`
+    )
+  }
+
   const headRes = await fetch(downloadUrl, { method: 'HEAD' })
   if (!headRes.ok) throw new Error(`Live DMG HEAD failed: ${headRes.status}`)
   const rangeRes = await fetch(downloadUrl, { headers: { Range: 'bytes=0-63' } })
@@ -476,6 +507,8 @@ async function main() {
     JSON.stringify(
       {
         ok: true,
+        edition: releaseEdition,
+        serverEdition: healthJson?.edition || null,
         storage: useOss ? 'oss' : 'ecs',
         released: version,
         dmgUrl: downloadUrl,
