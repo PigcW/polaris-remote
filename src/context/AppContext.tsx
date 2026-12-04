@@ -670,6 +670,11 @@ export const AppProvider: React.FC<{
   const ruleBytesRef = useRef<Map<string, number>>(new Map())
   const ruleBytesFlushTimerRef = useRef<number | null>(null)
   const devicesRef = useRef<Device[]>([])
+  const appLowPowerRef = useRef(false)
+  const signalingConnectedRef = useRef(false)
+  const lastRttUiUpdateAtRef = useRef(0)
+  const lastDisplayedRttRef = useRef(0)
+  const signalingRttMsRef = useRef(0)
   const [deviceSnapshots, setDeviceSnapshots] = useState<Record<string, string>>({})
   const portMappingsRef = useRef<PortMappingRule[]>([])
   const addPortMappingRef = useRef<
@@ -1082,9 +1087,31 @@ export const AppProvider: React.FC<{
         online: signalingConnected,
         localId: localCodeId || '',
         activeControlledCount: controlledSessions.length,
+        activeControllingCount: activeSession ? 1 : 0,
       })
       .catch(() => {})
-  }, [signalingConnected, localCodeId, controlledSessions.length])
+  }, [signalingConnected, localCodeId, controlledSessions.length, activeSession])
+
+  useEffect(() => {
+    const applyLowPower = (lowPower: boolean) => {
+      appLowPowerRef.current = lowPower
+      signalingRef.current?.setLowPowerMode(lowPower)
+    }
+    const unsubPower = window.easyRemoteNative?.onAppPowerState?.((state) => {
+      applyLowPower(Boolean(state?.lowPower))
+    })
+    const onVisibilityChange = () => {
+      if (typeof document === 'undefined') return
+      const hasSession = Boolean(activeSessionRef.current || controlledSessionsRef.current.length > 0)
+      const hidden = document.visibilityState !== 'visible'
+      applyLowPower(!hasSession && hidden)
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      unsubPower?.()
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [])
 
   useEffect(() => {
     if (!signalingConnected) return
@@ -1797,13 +1824,35 @@ export const AppProvider: React.FC<{
     })
 
     const unsubStatus = client.onStatusChange((connected, rttMs, ips) => {
-      setSignalingConnected(connected)
-      setSignalingRttMs(rttMs)
-      setLanIps(ips)
+      const wasConnected = signalingConnectedRef.current
+      signalingConnectedRef.current = connected
+      signalingRttMsRef.current = rttMs
+      if (wasConnected !== connected) {
+        setSignalingConnected(connected)
+      }
+      setLanIps((prev) =>
+        prev.length === ips.length && prev.every((v, i) => v === ips[i]) ? prev : ips
+      )
       if (!connected) {
-        setRttHistory([])
-      } else {
+        lastDisplayedRttRef.current = 0
+        lastRttUiUpdateAtRef.current = 0
+        setSignalingRttMs(0)
+        setRttHistory((prev) => (prev.length === 0 ? prev : []))
+        return
+      }
+      if (!wasConnected) {
         void rtc.prefetchIceCredentials().catch(() => {})
+      }
+      if (appLowPowerRef.current || (typeof document !== 'undefined' && document.visibilityState !== 'visible')) {
+        return
+      }
+      const now = Date.now()
+      const rttDelta = Math.abs(lastDisplayedRttRef.current - rttMs)
+      const elapsed = now - lastRttUiUpdateAtRef.current
+      if (lastRttUiUpdateAtRef.current === 0 || rttDelta >= 4 || elapsed >= 15_000) {
+        lastDisplayedRttRef.current = rttMs
+        lastRttUiUpdateAtRef.current = now
+        setSignalingRttMs(rttMs)
         if (rttMs > 0) {
           setRttHistory((prev) => [...prev.slice(-19), rttMs])
         }
@@ -2756,7 +2805,7 @@ export const AppProvider: React.FC<{
             ? p.monitors
             : [{ id: 'm1', name: '实时捕获屏', resolution: '1920×1080', refreshRate: 60, isPrimary: true }],
         quickApps: [],
-        latencyMs: signalingRttMs || 8,
+        latencyMs: signalingRttMsRef.current || 8,
         ip: p.ip || '127.0.0.1',
       }))
 
@@ -2799,7 +2848,7 @@ export const AppProvider: React.FC<{
     return isElectronRuntime
       ? [...remoteLiveDevices, ...staticDevices, ...offlineHistoryDevices]
       : [...remoteLiveDevices, ...offlineHistoryDevices]
-  }, [clientId, isElectronRuntime, livePeers, offlineBoundPeers, settings.account?.accountId, settings.account?.loggedIn, signalingRttMs, staticDevices])
+  }, [clientId, isElectronRuntime, livePeers, offlineBoundPeers, settings.account?.accountId, settings.account?.loggedIn, staticDevices])
 
   useEffect(() => {
     if (standaloneDesktop) return
@@ -2884,6 +2933,7 @@ export const AppProvider: React.FC<{
   )
 
   const cleanupHostControlledHardware = useCallback(() => {
+    window.easyRemoteNative?.injectInput?.({ type: 'release_all_mouse' }).catch(() => {})
     window.easyRemoteNative?.setPrivacyScreen?.({ mode: 'off' }).catch(() => {})
     window.easyRemoteNative?.setSystemMute?.(false).catch(() => {})
     if (cursorPollTimerRef.current !== null) {
@@ -4596,6 +4646,7 @@ export const AppProvider: React.FC<{
       probeAndSelectBestStun(true)
     }, 1800)
     const periodicTimer = window.setInterval(() => {
+      if (appLowPowerRef.current) return
       probeAndSelectBestStun(true)
     }, 300_000)
     return () => {

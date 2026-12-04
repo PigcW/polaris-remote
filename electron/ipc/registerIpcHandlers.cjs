@@ -385,6 +385,24 @@ function registerIpcHandlers(deps) {
       const thumbW = Math.max(2, Math.round(dw * Math.min(1, scale)))
       const thumbH = Math.max(2, Math.round(dh * Math.min(1, scale)))
 
+      if (process.platform === 'darwin' && screenStatus === 'granted') {
+        const nativeShot = await getHostAgent().captureScreenshotNative({
+          displayId: matchedDisplay?.id || wanted || 0,
+          maxEdge,
+          quality,
+        })
+        if (nativeShot?.ok && nativeShot.dataUrl) {
+          return {
+            ok: true,
+            dataUrl: nativeShot.dataUrl,
+            width: nativeShot.width || thumbW,
+            height: nativeShot.height || thumbH,
+            matchedTarget: Boolean(wanted > 0 ? nativeShot.matchedTarget : true),
+            screenRecordingStatus: screenStatus,
+          }
+        }
+      }
+
       const sources = await desktopCapturer.getSources({
         types: ['screen'],
         thumbnailSize: { width: thumbW, height: thumbH },

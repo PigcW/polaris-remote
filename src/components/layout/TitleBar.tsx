@@ -56,9 +56,11 @@ export const TitleBar: React.FC = () => {
         : '本地节点就绪'
       : '重连中...'
 
+  const overlayActive = Boolean(activeSession && !activeSession.minimized)
+
   return (
     <header
-      className={`er-drag-region relative z-20 flex h-10 shrink-0 select-none items-center justify-between bg-[var(--er-sidebar)] pr-3.5 ${
+      className={`${overlayActive ? 'er-no-drag' : 'er-drag-region'} relative z-20 flex h-10 shrink-0 select-none items-center justify-between bg-[var(--er-sidebar)] pr-3.5 ${
         isElectronRuntime ? 'pl-[76px]' : 'pl-4'
       }`}
     >
@@ -71,7 +73,7 @@ export const TitleBar: React.FC = () => {
           </span>
         )}
         <span className="font-metric truncate text-[10.5px] font-medium tracking-[0.04em] text-[var(--er-text-3)]">
-          v{updateState?.currentVersion || '1.0.2'}
+          v{updateState?.currentVersion || '1.0.3'}
         </span>
         {(hasReadyUpdate || hasAvailableUpdate) && (
           <button
@@ -156,10 +158,7 @@ export const TitleBar: React.FC = () => {
           >
             <span className="relative flex h-2 w-2">
               {serverStatus === 'connected' ? (
-                <>
-                  <span className="animate-pulse-ring absolute inline-flex h-full w-full rounded-full bg-[var(--er-online)] opacity-75" />
-                  <span className="relative inline-flex h-2 w-2 rounded-full bg-[var(--er-online)]" />
-                </>
+                <span className="relative inline-flex h-2 w-2 rounded-full bg-[var(--er-online)] ring-2 ring-[var(--er-online)]/25" />
               ) : awaitingCloudLogin ? (
                 <span className="relative inline-flex h-2 w-2 rounded-full bg-[var(--er-accent)]" />
               ) : (

@@ -1227,7 +1227,38 @@ async function testSprint25StabilityAndWeakNet() {
   )
   assert.match(composeSrc, /--tls-listening-port=5349/)
 
-  console.log('[PASS] 9. Sprint 2.5 contracts (ICE restart, pong timeout, MOUSE_MOVE_CHANNEL, AIMD Soft-BWE, ICE prefetch, WebP relay, Tray watchdog)')
+  // Toolbar er-no-drag protection & PointerLock/Mouse parity contracts
+  const titleBarSrc = fs.readFileSync(path.join(ROOT, 'src', 'components', 'layout', 'TitleBar.tsx'), 'utf8')
+  const overlaySrc = fs.readFileSync(path.join(ROOT, 'src', 'components', 'session', 'RemoteSessionOverlay.tsx'), 'utf8')
+  const fcbSrc = fs.readFileSync(path.join(ROOT, 'src', 'components', 'session', 'FloatingControlBar.tsx'), 'utf8')
+  const vpSrc = fs.readFileSync(path.join(ROOT, 'src', 'components', 'session', 'LiveVideoViewport.tsx'), 'utf8')
+  const addonSrc = fs.readFileSync(path.join(ROOT, 'native', 'macos', 'easyremote_input_addon.mm'), 'utf8')
+  assert.match(titleBarSrc, /overlayActive\s*\?\s*'er-no-drag'\s*:\s*'er-drag-region'/)
+  assert.match(overlaySrc, /er-no-drag fixed z-40/)
+  assert.match(fcbSrc, /er-no-drag pointer-events-auto fixed left-1\/2 z-50/)
+  assert.match(fcbSrc, /e\.stopPropagation\(\)/)
+  assert.match(vpSrc, /relResidualRef/)
+  assert.match(vpSrc, /updateSession\(\{\s*gameMouseMode:\s*false\s*\}\)/)
+  assert.match(addonSrc, /releaseAllMouseButtonsNative/)
+  assert.match(addonSrc, /bounds\.size\.width\s*-\s*1\.0/)
+
+  // UU-parity performance & low-power optimization contracts
+  assert.match(sigSrc, /LOW_POWER_PING_INTERVAL_MS\s*=\s*20000/)
+  assert.match(sigSrc, /setLowPowerMode\s*\(/)
+  assert.match(mainSrc, /setBackgroundThrottling/)
+  assert.match(mainSrc, /APP_POWER_STATE/)
+  const hostAgentSrc = fs.readFileSync(path.join(ROOT, 'electron', 'hostAgent.cjs'), 'utf8')
+  assert.match(hostAgentSrc, /ensureCoreSubsystems/)
+  assert.match(hostAgentSrc, /captureScreenshotNative/)
+  assert.match(rtcSrc, /replaceTrack\(null\)/)
+  assert.doesNotMatch(titleBarSrc, /animate-pulse-ring/)
+  const swiftEngineSrc = fs.readFileSync(path.join(ROOT, 'native', 'macos', 'EasyRemoteMediaEngine.swift'), 'utf8')
+  assert.match(swiftEngineSrc, /kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange/)
+  assert.match(swiftEngineSrc, /case "--screenshot":/)
+  assert.match(swiftEngineSrc, /screensDidSleepNotification/)
+  assert.match(swiftEngineSrc, /isFloatAudioSilent/)
+
+  console.log('[PASS] 9. Sprint 2.5 contracts (ICE restart, pong timeout, MOUSE_MOVE_CHANNEL, AIMD Soft-BWE, ICE prefetch, WebP relay, Tray watchdog, toolbar mouse parity & UU perf optimization)')
 }
 
 async function main() {

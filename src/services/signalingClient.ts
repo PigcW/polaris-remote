@@ -63,12 +63,15 @@ export class SignalingClient {
   private disposed = false
   private authToken = ''
   private accountToken = ''
+  private lowPowerMode = false
   public connected = false
   public rttMs = 0
   public lanIps: string[] = []
 
   private static readonly PING_INTERVAL_MS = 5000
+  private static readonly LOW_POWER_PING_INTERVAL_MS = 20000
   private static readonly PONG_TIMEOUT_MS = 12000
+  private static readonly LOW_POWER_PONG_TIMEOUT_MS = 45000
   private static readonly BACKOFF_STEPS_MS = [500, 1000, 2000, 4000, 8000, 15000]
 
   constructor(url: string, authToken = '', accountToken = '') {
@@ -269,16 +272,38 @@ export class SignalingClient {
     }
   }
 
+  private getPingIntervalMs(): number {
+    return this.lowPowerMode
+      ? SignalingClient.LOW_POWER_PING_INTERVAL_MS
+      : SignalingClient.PING_INTERVAL_MS
+  }
+
+  private getPongTimeoutMs(): number {
+    return this.lowPowerMode
+      ? SignalingClient.LOW_POWER_PONG_TIMEOUT_MS
+      : SignalingClient.PONG_TIMEOUT_MS
+  }
+
+  setLowPowerMode(enabled: boolean) {
+    const next = Boolean(enabled)
+    if (this.lowPowerMode === next) return
+    this.lowPowerMode = next
+    if (this.connected && this.ws?.readyState === WebSocket.OPEN) {
+      this.startPing()
+    }
+  }
+
   private resetPongWatchdog() {
     if (this.pongTimeoutTimer !== null) {
       window.clearTimeout(this.pongTimeoutTimer)
       this.pongTimeoutTimer = null
     }
+    const timeoutMs = this.getPongTimeoutMs()
     this.pongTimeoutTimer = window.setTimeout(() => {
       this.pongTimeoutTimer = null
       if (this.disposed) return
       const staleMs = Date.now() - this.lastPongAt
-      if (staleMs >= SignalingClient.PONG_TIMEOUT_MS) {
+      if (staleMs >= this.getPongTimeoutMs()) {
         const staleWs = this.ws
         this.ws = null
         this.connected = false
@@ -291,7 +316,7 @@ export class SignalingClient {
         }
         this.scheduleReconnect()
       }
-    }, SignalingClient.PONG_TIMEOUT_MS)
+    }, timeoutMs)
   }
 
   private startPing() {
@@ -300,7 +325,7 @@ export class SignalingClient {
     this.resetPongWatchdog()
     this.send({ type: 'ping', ts: Date.now() })
     this.pingTimer = window.setInterval(() => {
-      if (Date.now() - this.lastPongAt > SignalingClient.PONG_TIMEOUT_MS) {
+      if (Date.now() - this.lastPongAt > this.getPongTimeoutMs()) {
         const staleWs = this.ws
         this.ws = null
         this.connected = false
@@ -315,7 +340,7 @@ export class SignalingClient {
         return
       }
       this.send({ type: 'ping', ts: Date.now() })
-    }, SignalingClient.PING_INTERVAL_MS)
+    }, this.getPingIntervalMs())
   }
 
   private stopPing() {

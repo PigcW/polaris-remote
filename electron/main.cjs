@@ -12,6 +12,7 @@ const {
   ipcMain,
   Menu,
   nativeImage,
+  powerMonitor,
   powerSaveBlocker,
   screen,
   session,
@@ -48,9 +49,55 @@ const mainState = {
     online: false,
     localId: '',
     activeControlledCount: 0,
+    activeControllingCount: 0,
   },
+  powerState: {
+    hidden: false,
+    minimized: false,
+    screenLocked: false,
+    systemSuspended: false,
+  },
+  lastLowPower: null,
 }
 const renderCrashTimestamps = []
+
+function computeLowPowerState() {
+  const hasActiveSession =
+    (Number(mainState.trayStatus.activeControlledCount) || 0) > 0 ||
+    (Number(mainState.trayStatus.activeControllingCount) || 0) > 0 ||
+    activeVirtualDisplayIds.size > 0
+  const hiddenOrMin =
+    !mainWindow ||
+    mainWindow.isDestroyed() ||
+    mainState.powerState.hidden ||
+    mainState.powerState.minimized ||
+    !mainWindow.isVisible()
+  const systemAsleep = mainState.powerState.systemSuspended || mainState.powerState.screenLocked
+  // Suspend non-essential timers/compositing whenever idle & hidden/minimized or system locked/asleep
+  const lowPower = (!hasActiveSession && hiddenOrMin) || (!hasActiveSession && systemAsleep)
+  return {
+    lowPower,
+    hidden: Boolean(mainState.powerState.hidden || !mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()),
+    minimized: Boolean(mainState.powerState.minimized),
+    screenLocked: Boolean(mainState.powerState.screenLocked),
+    systemSuspended: Boolean(mainState.powerState.systemSuspended),
+  }
+}
+
+function syncPowerMode() {
+  const next = computeLowPowerState()
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.webContents.setBackgroundThrottling(Boolean(next.lowPower))
+    } catch {
+      // ignore if webContents unavailable
+    }
+  }
+  if (mainState.lastLowPower !== next.lowPower) {
+    mainState.lastLowPower = next.lowPower
+    broadcastToRenderers(IPC_EVENTS.APP_POWER_STATE, next)
+  }
+}
 
 function syncSecondScreenWakeLock() {
   if (activeVirtualDisplayIds.size > 0) {
@@ -612,15 +659,33 @@ function rebuildTrayMenu() {
 }
 
 function updateTrayStatus(patch = {}) {
+  const prev = mainState.trayStatus || {}
+  const nextOnline = typeof patch?.online === 'boolean' ? patch.online : prev.online
+  const nextLocalId = typeof patch?.localId === 'string' ? patch.localId : prev.localId
+  const nextControlled =
+    typeof patch?.activeControlledCount === 'number'
+      ? Math.max(0, patch.activeControlledCount)
+      : prev.activeControlledCount
+  const nextControlling =
+    typeof patch?.activeControllingCount === 'number'
+      ? Math.max(0, patch.activeControllingCount)
+      : prev.activeControllingCount
+
+  const trayMenuDirty =
+    nextOnline !== prev.online ||
+    nextLocalId !== prev.localId ||
+    nextControlled !== prev.activeControlledCount
+
   mainState.trayStatus = {
-    ...mainState.trayStatus,
-    ...(typeof patch?.online === 'boolean' ? { online: patch.online } : {}),
-    ...(typeof patch?.localId === 'string' ? { localId: patch.localId } : {}),
-    ...(typeof patch?.activeControlledCount === 'number'
-      ? { activeControlledCount: Math.max(0, patch.activeControlledCount) }
-      : {}),
+    online: nextOnline,
+    localId: nextLocalId,
+    activeControlledCount: nextControlled,
+    activeControllingCount: nextControlling,
   }
-  rebuildTrayMenu()
+  if (trayMenuDirty || Object.keys(patch).length === 0) {
+    rebuildTrayMenu()
+  }
+  syncPowerMode()
 }
 
 function createWindow() {
@@ -639,7 +704,26 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
+      backgroundThrottling: true,
     },
+  })
+
+  mainWindow.on('hide', () => {
+    mainState.powerState.hidden = true
+    syncPowerMode()
+  })
+  mainWindow.on('show', () => {
+    mainState.powerState.hidden = false
+    mainState.powerState.minimized = false
+    syncPowerMode()
+  })
+  mainWindow.on('minimize', () => {
+    mainState.powerState.minimized = true
+    syncPowerMode()
+  })
+  mainWindow.on('restore', () => {
+    mainState.powerState.minimized = false
+    syncPowerMode()
   })
 
   mainWindow.on('enter-full-screen', () => {
@@ -718,7 +802,7 @@ function createWindow() {
 
 async function bootMultiTierServices() {
   try {
-    const subs = await hostAgent.ensureSubsystems()
+    const subs = await hostAgent.ensureCoreSubsystems()
     const signalArg = process.argv.find((a) => a.startsWith('--signal='))
     const signalUrl =
       (signalArg ? signalArg.slice('--signal='.length) : '') || process.env.EASYREMOTE_SIGNAL_URL || ''
@@ -814,6 +898,23 @@ app.whenReady().then(async () => {
   updatePeriodicTimer = setInterval(() => {
     polarisUpdater?.checkForUpdates({ trigger: 'timer' }).catch(() => {})
   }, 6 * 60 * 60 * 1000)
+
+  powerMonitor.on('suspend', () => {
+    mainState.powerState.systemSuspended = true
+    syncPowerMode()
+  })
+  powerMonitor.on('resume', () => {
+    mainState.powerState.systemSuspended = false
+    syncPowerMode()
+  })
+  powerMonitor.on('lock-screen', () => {
+    mainState.powerState.screenLocked = true
+    syncPowerMode()
+  })
+  powerMonitor.on('unlock-screen', () => {
+    mainState.powerState.screenLocked = false
+    syncPowerMode()
+  })
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()

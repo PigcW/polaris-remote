@@ -135,6 +135,7 @@ const IPC_EVENTS = {
   REMOTE_PORT_DATA: 'native:remotePortData',
   REMOTE_PORT_CLOSED: 'native:remotePortClosed',
   UPDATE_STATE_CHANGED: 'native:updateStateChanged',
+  APP_POWER_STATE: 'native:appPowerState',
 }
 
 module.exports = { IPC_CHANNELS, IPC_EVENTS }

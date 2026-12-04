@@ -102,7 +102,7 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
     }
 
     pullVisibleSnapshots()
-    const timer = window.setInterval(pullVisibleSnapshots, 45_000)
+    const timer = window.setInterval(pullVisibleSnapshots, 300_000)
     return () => window.clearInterval(timer)
   }, [activeSession, refreshDeviceSnapshot, snapshotTargetIdsKey])
 

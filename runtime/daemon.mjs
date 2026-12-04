@@ -84,7 +84,8 @@ export class EasyRemoteDaemon {
     if (res.started) {
       this.guardianTimer = setInterval(() => {
         ensureDataDirectories()
-      }, 30000)
+      }, 600_000)
+      this.guardianTimer.unref?.()
     }
     return res
   }

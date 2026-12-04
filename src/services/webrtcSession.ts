@@ -193,6 +193,7 @@ export class WebRTCSessionManager {
   private relayImageMime: 'image/webp' | 'image/jpeg' | null = null
   private softBweEnabled = true
   private softBweState: SoftBweState = createSoftBweState(25, 25)
+  private hostVideoPaused = false
   private lastPacketsLost = 0
   private lastPacketsRecv = 0
   private pendingDcRpcs = new Map<
@@ -330,9 +331,20 @@ export class WebRTCSessionManager {
           iceServers,
           policy,
         })
+      } else {
+        this.iceCredsCache.set(cacheKey, {
+          expiresAt: Date.now() + 60_000,
+          iceServers: [],
+          policy: null,
+        })
       }
       return { iceServers, policy }
     } catch {
+      this.iceCredsCache.set(cacheKey, {
+        expiresAt: Date.now() + 60_000,
+        iceServers: [],
+        policy: null,
+      })
       return { iceServers: [], policy: null }
     }
   }
@@ -1139,9 +1151,49 @@ export class WebRTCSessionManager {
     return remoteStreamPromise
   }
 
-  setHostVideoPaused(paused: boolean) {
+  async setHostVideoPaused(paused: boolean) {
+    this.hostVideoPaused = Boolean(paused)
+    if (paused) {
+      if (this.pc && this.role === 'host') {
+        const senders = this.pc.getSenders().filter((s) => s.track?.kind === 'video')
+        await Promise.all(senders.map((s) => s.replaceTrack(null).catch(() => {})))
+      }
+      if (this.localStream) {
+        for (const track of this.localStream.getVideoTracks()) {
+          try {
+            track.enabled = false
+            track.stop()
+            this.localStream.removeTrack(track)
+          } catch {
+            // ignore stop errors
+          }
+        }
+      }
+      return
+    }
+    if (this.pc && this.role === 'host' && (!this.localStream || this.localStream.getVideoTracks().length === 0)) {
+      try {
+        const freshStream = await this.acquireElectronFullScreenStream(60)
+        if (freshStream && !this.hostVideoPaused && this.pc && this.role === 'host') {
+          this.localStream = freshStream
+          const newTrack = freshStream.getVideoTracks()[0]
+          if (newTrack) {
+            if ('contentHint' in newTrack) newTrack.contentHint = 'detail'
+            const videoSender = this.pc.getSenders().find((s) => !s.track || s.track.kind === 'video')
+            if (videoSender) {
+              await videoSender.replaceTrack(newTrack).catch(() => {})
+            }
+          }
+        } else {
+          freshStream?.getTracks().forEach((t) => t.stop())
+        }
+      } catch {
+        // ignore re-acquire error if screen permission revoked
+      }
+      return
+    }
     this.localStream?.getVideoTracks().forEach((track) => {
-      track.enabled = !paused
+      track.enabled = true
     })
   }
 
@@ -1496,6 +1548,7 @@ export class WebRTCSessionManager {
     this.lastPacketsRecv = 0
     this.statsTimer = window.setInterval(async () => {
       if (this.transportPath === 'relay-tcp') return
+      if (this.role === 'host' && this.hostVideoPaused) return
       try {
         const report = await pc.getStats()
         let fps = 60
@@ -1681,6 +1734,7 @@ export class WebRTCSessionManager {
     }
     this.iceRestartAttempts = 0
     this.iceRestartInFlight = false
+    this.hostVideoPaused = false
     this.lastPacketsLost = 0
     this.lastPacketsRecv = 0
     if (this.relayFallbackTimer !== null) {

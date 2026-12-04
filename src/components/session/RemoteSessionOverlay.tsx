@@ -420,7 +420,7 @@ export const RemoteSessionOverlay: React.FC<{ standaloneMode?: boolean; pipMode?
 
   return (
     <div
-      className={`fixed z-40 flex flex-col ${
+      className={`er-no-drag fixed z-40 flex flex-col ${
         isSmallWindow
           ? 'er-pop-in h-[340px] w-[560px] overflow-hidden rounded-2xl border border-white/[0.14] bg-[#070B14] shadow-[0_24px_60px_rgba(0,0,0,0.68),inset_0_1px_0_rgba(255,255,255,0.10)]'
           : 'inset-0 bg-[#070B14] transition-opacity duration-200'
@@ -651,7 +651,7 @@ export const RemoteSessionOverlay: React.FC<{ standaloneMode?: boolean; pipMode?
             <span className="h-2 w-2 shrink-0 rounded-full bg-[#10B981]" />
             <span className="truncate font-medium">{device.name} (小窗模式)</span>
           </div>
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="er-no-drag flex shrink-0 items-center gap-1.5">
             <div className="w-16">
               <PrecisionSlider
                 compact
@@ -759,7 +759,7 @@ export const RemoteSessionOverlay: React.FC<{ standaloneMode?: boolean; pipMode?
 
       {/* Anti-Misclick Close Confirmation Modal (WindowTab / OS PiP) */}
       {confirmClose && (
-        <div className="er-backdrop-in fixed inset-0 z-[80] flex items-center justify-center bg-black/55 backdrop-blur-sm">
+        <div className="er-backdrop-in er-no-drag fixed inset-0 z-[80] flex items-center justify-center bg-black/55 backdrop-blur-sm">
           <div className="er-pop-in w-[340px] rounded-2xl border border-white/[0.12] bg-[#111827]/90 p-5 text-[#F8FAFC] shadow-[0_24px_60px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.10)] backdrop-blur-xl">
             <h3 className="font-display text-[15px] font-semibold">确认退出当前远程桌面？</h3>
             <p className="mt-1.5 text-[12px] leading-relaxed text-[#94A3B8]">

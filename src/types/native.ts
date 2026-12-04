@@ -446,10 +446,20 @@ export interface EasyRemoteNativeBridge {
   updateInstall?: (opts?: Record<string, any>) => Promise<{ ok: boolean; mode?: 'relaunch' | 'finder'; dmgPath?: string; version?: string; message?: string; error?: string }>
   updateOpenDmg?: () => Promise<{ ok: boolean; dmgPath?: string; error?: string }>
   onUpdateStateChanged?: (cb: (update: UpdateViewModel) => void) => () => void
+  onAppPowerState?: (
+    cb: (state: {
+      lowPower: boolean
+      hidden: boolean
+      minimized: boolean
+      screenLocked: boolean
+      systemSuspended: boolean
+    }) => void
+  ) => () => void
   updateTrayStatus?: (status: {
     online?: boolean
     localId?: string
     activeControlledCount?: number
+    activeControllingCount?: number
   }) => Promise<{ ok: boolean }>
 }
 

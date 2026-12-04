@@ -38,40 +38,16 @@ class HostAgent {
     this.lastUntrustedNotifyTs = 0
     this.recordingStreams = new Map()
     this.subsystemsPromise = null
+    this.coreSubsystemsPromise = null
     this.platformProvider = null
   }
 
-  async ensureSubsystems() {
-    if (!this.subsystemsPromise) {
-      this.subsystemsPromise = (async () => {
-        const [
-          cfg,
-          pol,
-          ft,
-          tmuxMod,
-          chromeMod,
-          proxyMod,
-          metricsMod,
-          wolMod,
-          proberMod,
-          lanDiscMod,
-          portScannerMod,
-          providerMod,
-          daemonMod,
-          svcMod,
-          protoMod,
-        ] = await Promise.all([
+  async ensureCoreSubsystems() {
+    if (!this.coreSubsystemsPromise) {
+      this.coreSubsystemsPromise = (async () => {
+        const [cfg, pol, providerMod, daemonMod, svcMod, protoMod] = await Promise.all([
           import('../shared/configStore.mjs'),
           import('../shared/streamerPolicy.mjs'),
-          import('../runtime/subsystems/fileTransferEngine.mjs'),
-          import('../runtime/subsystems/tmuxController.mjs'),
-          import('../runtime/subsystems/chromeController.mjs'),
-          import('../runtime/subsystems/proxyManager.mjs'),
-          import('../runtime/subsystems/systemMetrics.mjs'),
-          import('../runtime/subsystems/wolSender.mjs'),
-          import('../runtime/subsystems/nodeProber.mjs'),
-          import('../runtime/subsystems/lanDiscovery.mjs'),
-          import('../runtime/subsystems/portScanner.mjs'),
           import('../runtime/native/platformProvider.mjs'),
           import('../runtime/daemon.mjs'),
           import('../runtime/service.mjs'),
@@ -81,6 +57,44 @@ class HostAgent {
         return {
           configStore: cfg,
           streamerPolicy: pol,
+          platformProvider: this.platformProvider,
+          daemonMod,
+          svcMod,
+          protocol: protoMod,
+        }
+      })()
+    }
+    return this.coreSubsystemsPromise
+  }
+
+  async ensureSubsystems() {
+    if (!this.subsystemsPromise) {
+      this.subsystemsPromise = (async () => {
+        const [
+          core,
+          ft,
+          tmuxMod,
+          chromeMod,
+          proxyMod,
+          metricsMod,
+          wolMod,
+          proberMod,
+          lanDiscMod,
+          portScannerMod,
+        ] = await Promise.all([
+          this.ensureCoreSubsystems(),
+          import('../runtime/subsystems/fileTransferEngine.mjs'),
+          import('../runtime/subsystems/tmuxController.mjs'),
+          import('../runtime/subsystems/chromeController.mjs'),
+          import('../runtime/subsystems/proxyManager.mjs'),
+          import('../runtime/subsystems/systemMetrics.mjs'),
+          import('../runtime/subsystems/wolSender.mjs'),
+          import('../runtime/subsystems/nodeProber.mjs'),
+          import('../runtime/subsystems/lanDiscovery.mjs'),
+          import('../runtime/subsystems/portScanner.mjs'),
+        ])
+        return {
+          ...core,
           fileEngine: new ft.FileTransferEngine(),
           tmux: new tmuxMod.TmuxController({
             onOutput: this.onTerminalOutput,
@@ -97,10 +111,6 @@ class HostAgent {
           nodeProber: proberMod,
           lanDiscovery: lanDiscMod,
           portScanner: portScannerMod,
-          platformProvider: this.platformProvider,
-          daemonMod,
-          svcMod,
-          protocol: protoMod,
         }
       })()
     }
@@ -849,6 +859,55 @@ class HostAgent {
 
   getMediaEnginePath() {
     return path.join(this.appRoot, 'native', 'bin', 'easyremote-media-engine')
+  }
+
+  captureScreenshotNative({ displayId = 0, maxEdge = 720, quality = 68 } = {}) {
+    if (process.platform !== 'darwin') {
+      return Promise.resolve({ ok: false, error: 'unsupported_platform' })
+    }
+    const bin = this.getMediaEnginePath()
+    if (!fs.existsSync(bin)) {
+      return Promise.resolve({ ok: false, error: 'media_engine_binary_missing' })
+    }
+    return new Promise((resolve) => {
+      const args = [
+        '--screenshot',
+        '--display-id', String(displayId || 0),
+        '--width', String(Math.max(240, Math.min(1920, Number(maxEdge) || 720))),
+        '--quality', String(Math.max(0.35, Math.min(0.92, (Number(quality) || 68) / 100))),
+      ]
+      const proc = spawn(bin, args, { stdio: ['ignore', 'pipe', 'ignore'] })
+      const chunks = []
+      let settled = false
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        try { proc.kill() } catch {}
+        resolve({ ok: false, error: 'native_screenshot_timeout' })
+      }, 3500)
+      proc.stdout.on('data', (c) => chunks.push(c))
+      proc.on('error', (err) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve({ ok: false, error: err?.message || String(err) })
+      })
+      proc.on('exit', (code) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (code !== 0) {
+          resolve({ ok: false, error: `native_screenshot_exit_${code}` })
+          return
+        }
+        try {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8').trim())
+          resolve(parsed && typeof parsed === 'object' ? parsed : { ok: false, error: 'invalid_json' })
+        } catch {
+          resolve({ ok: false, error: 'invalid_native_screenshot_json' })
+        }
+      })
+    })
   }
 
   startNativeMediaStream({

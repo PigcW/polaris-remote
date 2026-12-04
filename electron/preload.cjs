@@ -156,5 +156,6 @@ contextBridge.exposeInMainWorld('easyRemoteNative', {
   updateInstall: (opts) => ipcRenderer.invoke('native:updateInstall', opts),
   updateOpenDmg: () => ipcRenderer.invoke('native:updateOpenDmg'),
   onUpdateStateChanged: (cb) => subscribe('native:updateStateChanged', cb),
+  onAppPowerState: (cb) => subscribe('native:appPowerState', cb),
   updateTrayStatus: (status) => ipcRenderer.invoke('native:updateTrayStatus', status),
 })

@@ -54,31 +54,31 @@ export const DeviceScreenSnapshot: React.FC<DeviceScreenSnapshotProps> = ({
         filter: isStandby ? 'brightness(0.42) saturate(0.5)' : undefined,
       }}
     >
-      {/* Atmospheric Wallpaper Depth Blobs */}
+      {/* Atmospheric Wallpaper Depth Blobs (pure radial gradients without costly blur-2xl offscreen passes) */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute -left-14 -top-14 h-[52%] w-[45%] rounded-full opacity-55 blur-2xl"
+        className="pointer-events-none absolute -left-14 -top-14 h-[56%] w-[50%] rounded-full opacity-55"
         style={{
           background:
             device.os === 'windows'
-              ? 'radial-gradient(circle, rgba(96,165,250,0.85), transparent 70%)'
+              ? 'radial-gradient(circle, rgba(96,165,250,0.65), transparent 70%)'
               : device.os === 'linux'
-                ? 'radial-gradient(circle, rgba(16,185,129,0.75), transparent 70%)'
+                ? 'radial-gradient(circle, rgba(16,185,129,0.55), transparent 70%)'
                 : variant === 1
-                  ? 'radial-gradient(circle, rgba(56,189,248,0.8), transparent 70%)'
-                  : 'radial-gradient(circle, rgba(129,140,248,0.75), transparent 70%)',
+                  ? 'radial-gradient(circle, rgba(56,189,248,0.6), transparent 70%)'
+                  : 'radial-gradient(circle, rgba(129,140,248,0.58), transparent 70%)',
         }}
       />
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute -bottom-14 -right-10 h-[56%] w-[48%] rounded-full opacity-45 blur-2xl"
+        className="pointer-events-none absolute -bottom-14 -right-10 h-[58%] w-[52%] rounded-full opacity-45"
         style={{
           background:
             device.os === 'windows'
-              ? 'radial-gradient(circle, rgba(168,85,247,0.8), transparent 70%)'
+              ? 'radial-gradient(circle, rgba(168,85,247,0.6), transparent 70%)'
               : device.os === 'linux'
-                ? 'radial-gradient(circle, rgba(14,165,233,0.7), transparent 70%)'
-                : 'radial-gradient(circle, rgba(45,212,191,0.75), transparent 70%)',
+                ? 'radial-gradient(circle, rgba(14,165,233,0.55), transparent 70%)'
+                : 'radial-gradient(circle, rgba(45,212,191,0.58), transparent 70%)',
         }}
       />
 
@@ -86,7 +86,7 @@ export const DeviceScreenSnapshot: React.FC<DeviceScreenSnapshotProps> = ({
       {device.os === 'macos' && (
         <div className="relative flex h-full w-full flex-col justify-between">
           {/* Translucent Menu Bar */}
-          <div className="flex h-[16px] items-center justify-between bg-black/22 px-3.5 backdrop-blur-md">
+          <div className="flex h-[16px] items-center justify-between bg-black/32 px-3.5">
             <div className="flex items-center gap-2">
               <span className="h-[6px] w-[6px] rounded-full bg-white/85" />
               <span className="h-[3.5px] w-6 rounded-full bg-white/75" />
@@ -104,7 +104,7 @@ export const DeviceScreenSnapshot: React.FC<DeviceScreenSnapshotProps> = ({
             {variant % 2 === 0 ? (
               <>
                 {/* Main Code / Studio Window */}
-                <div className="absolute left-[5%] top-[8%] h-[62%] w-[62%] overflow-hidden rounded-[9px] border border-white/18 bg-[#121826]/92 shadow-[0_14px_30px_rgba(0,0,0,0.34)] backdrop-blur-md">
+                <div className="absolute left-[5%] top-[8%] h-[62%] w-[62%] overflow-hidden rounded-[9px] border border-white/18 bg-[#121826]/95 shadow-[0_14px_30px_rgba(0,0,0,0.34)]">
                   <div className="flex h-[16px] items-center justify-between border-b border-white/10 px-2.5">
                     <div className="flex items-center gap-1.5">
                       <span className="h-[5px] w-[5px] rounded-full bg-[#FF5F57]" />
@@ -150,7 +150,7 @@ export const DeviceScreenSnapshot: React.FC<DeviceScreenSnapshotProps> = ({
                 </div>
 
                 {/* Secondary Porcelain Light Window */}
-                <div className="absolute bottom-[9%] right-[5%] h-[54%] w-[45%] overflow-hidden rounded-[9px] border border-white/60 bg-white/88 shadow-[0_14px_28px_rgba(15,23,42,0.26)] backdrop-blur-md">
+                <div className="absolute bottom-[9%] right-[5%] h-[54%] w-[45%] overflow-hidden rounded-[9px] border border-white/60 bg-white/95 shadow-[0_14px_28px_rgba(15,23,42,0.26)]">
                   <div className="flex h-[15px] items-center gap-1.5 border-b border-slate-900/10 px-2.5">
                     <span className="h-[4.5px] w-[4.5px] rounded-full bg-[#FF5F57]" />
                     <span className="h-[4.5px] w-[4.5px] rounded-full bg-[#FEBC2E]" />
@@ -172,7 +172,7 @@ export const DeviceScreenSnapshot: React.FC<DeviceScreenSnapshotProps> = ({
             ) : (
               <>
                 {/* Creative Canvas Studio Window */}
-                <div className="absolute right-[5%] top-[8%] h-[62%] w-[60%] overflow-hidden rounded-[9px] border border-white/55 bg-[#F8FAFC]/90 shadow-[0_14px_30px_rgba(15,23,42,0.28)] backdrop-blur-md">
+                <div className="absolute right-[5%] top-[8%] h-[62%] w-[60%] overflow-hidden rounded-[9px] border border-white/55 bg-[#F8FAFC]/95 shadow-[0_14px_30px_rgba(15,23,42,0.28)]">
                   <div className="flex h-[16px] items-center justify-between border-b border-slate-900/10 px-2.5">
                     <div className="flex items-center gap-1.5">
                       <span className="h-[5px] w-[5px] rounded-full bg-[#FF5F57]" />
@@ -200,7 +200,7 @@ export const DeviceScreenSnapshot: React.FC<DeviceScreenSnapshotProps> = ({
                 </div>
 
                 {/* Overlapping Floating Dark Terminal Card */}
-                <div className="absolute bottom-[9%] left-[5%] h-[49%] w-[46%] overflow-hidden rounded-[9px] border border-white/16 bg-[#0F172A]/92 shadow-[0_14px_28px_rgba(0,0,0,0.36)] backdrop-blur-md">
+                <div className="absolute bottom-[9%] left-[5%] h-[49%] w-[46%] overflow-hidden rounded-[9px] border border-white/16 bg-[#0F172A]/95 shadow-[0_14px_28px_rgba(0,0,0,0.36)]">
                   <div className="flex h-[15px] items-center gap-1.5 border-b border-white/10 px-2.5">
                     <span className="h-[4.5px] w-[4.5px] rounded-full bg-[#FF5F57]" />
                     <span className="h-[4.5px] w-[4.5px] rounded-full bg-[#FEBC2E]" />
@@ -220,7 +220,7 @@ export const DeviceScreenSnapshot: React.FC<DeviceScreenSnapshotProps> = ({
 
           {/* Centered Frosted Dock (Refined Porcelain/Cobalt/Slate Palette) */}
           <div className="mb-2.5 flex justify-center">
-            <div className="flex items-center gap-1.5 rounded-[10px] border border-white/30 bg-white/18 px-2.5 py-1.5 shadow-[0_6px_18px_rgba(15,23,42,0.18)] backdrop-blur-md">
+            <div className="flex items-center gap-1.5 rounded-[10px] border border-white/30 bg-white/24 px-2.5 py-1.5 shadow-[0_6px_18px_rgba(15,23,42,0.18)]">
               <span className="h-[12px] w-[12px] rounded-[3.5px] border border-white/40 bg-white/75" />
               <span className="h-[12px] w-[12px] rounded-[3.5px] border border-white/25 bg-sky-400/85" />
               <span className="h-[12px] w-[12px] rounded-[3.5px] border border-white/25 bg-indigo-400/80" />
@@ -238,7 +238,7 @@ export const DeviceScreenSnapshot: React.FC<DeviceScreenSnapshotProps> = ({
         <div className="relative flex h-full w-full flex-col justify-between">
           <div className="relative flex-1 px-4 py-3.5">
             {/* Fluent Mica GPU Studio Viewport */}
-            <div className="absolute left-[5.5%] top-[9%] h-[65%] w-[64%] overflow-hidden rounded-[8px] border border-white/18 bg-[#111827]/92 shadow-[0_16px_32px_rgba(0,0,0,0.42)] backdrop-blur-md">
+            <div className="absolute left-[5.5%] top-[9%] h-[65%] w-[64%] overflow-hidden rounded-[8px] border border-white/18 bg-[#111827]/95 shadow-[0_16px_32px_rgba(0,0,0,0.42)]">
               <div className="flex h-[16px] items-center justify-between border-b border-white/10 px-3">
                 <div className="flex items-center gap-2">
                   <span className="h-[6px] w-[6px] rounded-[1.5px] bg-sky-400" />
@@ -273,7 +273,7 @@ export const DeviceScreenSnapshot: React.FC<DeviceScreenSnapshotProps> = ({
             </div>
 
             {/* Secondary Explorer Pane */}
-            <div className="absolute bottom-[11%] right-[5%] h-[48%] w-[39%] overflow-hidden rounded-[8px] border border-white/20 bg-[#1B2436]/90 shadow-[0_12px_26px_rgba(0,0,0,0.36)] backdrop-blur-md">
+            <div className="absolute bottom-[11%] right-[5%] h-[48%] w-[39%] overflow-hidden rounded-[8px] border border-white/20 bg-[#1B2436]/95 shadow-[0_12px_26px_rgba(0,0,0,0.36)]">
               <div className="h-[14px] border-b border-white/10 bg-white/[0.04]" />
               <div className="space-y-2 p-2.5">
                 <div className="h-4 rounded bg-white/15" />
@@ -284,7 +284,7 @@ export const DeviceScreenSnapshot: React.FC<DeviceScreenSnapshotProps> = ({
           </div>
 
           {/* Windows 11 Centered Taskbar */}
-          <div className="flex h-[18px] items-center justify-between border-t border-white/15 bg-[#0F172A]/72 px-3.5 backdrop-blur-md">
+          <div className="flex h-[18px] items-center justify-between border-t border-white/15 bg-[#0F172A]/82 px-3.5">
             <span className="w-8" />
             <div className="flex items-center gap-2">
               <span className="grid h-[10px] w-[10px] grid-cols-2 gap-[1.5px]">
@@ -309,7 +309,7 @@ export const DeviceScreenSnapshot: React.FC<DeviceScreenSnapshotProps> = ({
       {device.os === 'linux' && (
         <div className="relative flex h-full w-full flex-col justify-between">
           {/* GNOME Top Pill Bar */}
-          <div className="flex h-[16px] items-center justify-between bg-black/45 px-3.5 backdrop-blur-md">
+          <div className="flex h-[16px] items-center justify-between bg-black/55 px-3.5">
             <span className="h-[4.5px] w-7 rounded-full bg-white/65" />
             <span className="h-[3.5px] w-11 rounded-full bg-white/80" />
             <div className="flex items-center gap-1.5">
@@ -358,7 +358,7 @@ export const DeviceScreenSnapshot: React.FC<DeviceScreenSnapshotProps> = ({
 
       {/* Standby / Offline Minimal Lock Veil (no big banner text) */}
       {isStandby && (
-        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-start bg-slate-950/38 pt-8 backdrop-blur-[1px]">
+        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-start bg-slate-950/48 pt-8">
           <div className="h-2.5 w-14 rounded-full bg-white/35" />
           <div className="mt-2 h-1.5 w-8 rounded-full bg-white/20" />
         </div>

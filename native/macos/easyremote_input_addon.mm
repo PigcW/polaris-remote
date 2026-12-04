@@ -17,6 +17,37 @@
 static NSMutableDictionary<NSNumber*, id>* gVirtualDisplays = nil;
 static double gLastMouseX = -1.0;
 static double gLastMouseY = -1.0;
+static uint32_t gPressedButtonsMask = 0;
+
+static uint32_t buttonBitForName(NSString* btnStr) {
+  if ([btnStr isEqualToString:@"right"]) return 1u << 1;
+  if ([btnStr isEqualToString:@"middle"]) return 1u << 2;
+  if ([btnStr isEqualToString:@"back"]) return 1u << 3;
+  if ([btnStr isEqualToString:@"forward"]) return 1u << 4;
+  return 1u << 0;
+}
+
+static void releaseAllMouseButtonsNative(CGPoint pt) {
+  if (gPressedButtonsMask == 0) return;
+  struct BtnSpec { uint32_t bit; CGEventType upType; CGMouseButton btn; int64_t btnNum; };
+  const BtnSpec specs[] = {
+    { 1u << 0, kCGEventLeftMouseUp, kCGMouseButtonLeft, -1 },
+    { 1u << 1, kCGEventRightMouseUp, kCGMouseButtonRight, -1 },
+    { 1u << 2, kCGEventOtherMouseUp, kCGMouseButtonCenter, 2 },
+    { 1u << 3, kCGEventOtherMouseUp, static_cast<CGMouseButton>(3), 3 },
+    { 1u << 4, kCGEventOtherMouseUp, static_cast<CGMouseButton>(4), 4 },
+  };
+  for (const auto& s : specs) {
+    if ((gPressedButtonsMask & s.bit) == 0) continue;
+    CGEventRef ev = CGEventCreateMouseEvent(nullptr, s.upType, pt, s.btn);
+    if (ev) {
+      if (s.btnNum >= 0) CGEventSetIntegerValueField(ev, kCGMouseEventButtonNumber, s.btnNum);
+      CGEventPost(kCGHIDEventTap, ev);
+      CFRelease(ev);
+    }
+  }
+  gPressedButtonsMask = 0;
+}
 
 static NSString* readHardwareUUID() {
   io_service_t platformExpert = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"));
@@ -119,7 +150,11 @@ static CGPoint targetPoint(double nx, double ny, int displayIndex, uint32_t expl
   CGRect bounds = CGDisplayBounds(did);
   double cx = std::min(1.0, std::max(0.0, nx));
   double cy = std::min(1.0, std::max(0.0, ny));
-  return CGPointMake(bounds.origin.x + cx * bounds.size.width, bounds.origin.y + cy * bounds.size.height);
+  double maxX = bounds.origin.x + std::max(0.0, bounds.size.width - 1.0);
+  double maxY = bounds.origin.y + std::max(0.0, bounds.size.height - 1.0);
+  double px = std::min(maxX, std::max(bounds.origin.x, bounds.origin.x + cx * bounds.size.width));
+  double py = std::min(maxY, std::max(bounds.origin.y, bounds.origin.y + cy * bounds.size.height));
+  return CGPointMake(px, py);
 }
 
 static CGPoint currentCursorInDisplay(int displayIndex, uint32_t explicitDisplayId, BOOL* outWasOutside) {
@@ -444,6 +479,9 @@ static std::string runCommandJson(const std::string& inputStr) {
         if ([cmd[@"clickCount"] respondsToSelector:@selector(intValue)]) {
           CGEventSetIntegerValueField(ev, kCGMouseEventClickState, clickCount);
         }
+        uint32_t bit = buttonBitForName(btnStr);
+        if (isDown) gPressedButtonsMask |= bit;
+        else gPressedButtonsMask &= ~bit;
         NSArray* mods = [cmd[@"modifiers"] isKindOfClass:[NSArray class]] ? cmd[@"modifiers"] : nil;
         if (mods.count > 0) CGEventSetFlags(ev, flagsFromArray(mods));
         CGEventPost(kCGHIDEventTap, ev);
@@ -522,6 +560,13 @@ static std::string runCommandJson(const std::string& inputStr) {
       return [toJsonString(@{ @"ok": @YES, @"inProcess": @YES, @"trusted": @(trusted) }) UTF8String];
     }
 
+    if ([type isEqualToString:@"release_all_mouse"]) {
+      BOOL wasOutside = NO;
+      CGPoint cur = currentCursorInDisplay(displayIndex, explicitDisplayId, &wasOutside);
+      releaseAllMouseButtonsNative(cur);
+      return [toJsonString(@{ @"ok": @YES, @"inProcess": @YES, @"trusted": @(trusted) }) UTF8String];
+    }
+
     if ([type isEqualToString:@"mouse_move_relative"]) {
       double dx = [cmd[@"dx"] respondsToSelector:@selector(doubleValue)] ? [cmd[@"dx"] doubleValue] : 0.0;
       double dy = [cmd[@"dy"] respondsToSelector:@selector(doubleValue)] ? [cmd[@"dy"] doubleValue] : 0.0;
@@ -537,6 +582,7 @@ static std::string runCommandJson(const std::string& inputStr) {
       NSString* dragging = [cmd[@"dragging"] isKindOfClass:[NSString class]] ? [cmd[@"dragging"] lowercaseString] : @"";
       CGEventType evType = kCGEventMouseMoved;
       CGMouseButton btn = kCGMouseButtonLeft;
+      int64_t sideBtnNum = -1;
       if ([dragging isEqualToString:@"left"]) {
         evType = kCGEventLeftMouseDragged;
         btn = kCGMouseButtonLeft;
@@ -546,9 +592,21 @@ static std::string runCommandJson(const std::string& inputStr) {
       } else if ([dragging isEqualToString:@"middle"]) {
         evType = kCGEventOtherMouseDragged;
         btn = kCGMouseButtonCenter;
+        sideBtnNum = 2;
+      } else if ([dragging isEqualToString:@"back"]) {
+        evType = kCGEventOtherMouseDragged;
+        btn = static_cast<CGMouseButton>(3);
+        sideBtnNum = 3;
+      } else if ([dragging isEqualToString:@"forward"]) {
+        evType = kCGEventOtherMouseDragged;
+        btn = static_cast<CGMouseButton>(4);
+        sideBtnNum = 4;
       }
       CGEventRef ev = CGEventCreateMouseEvent(nullptr, evType, CGPointMake(nx, ny), btn);
       if (ev) {
+        if (sideBtnNum >= 0) {
+          CGEventSetIntegerValueField(ev, kCGMouseEventButtonNumber, sideBtnNum);
+        }
         CGEventSetIntegerValueField(ev, kCGMouseEventDeltaX, llround(dx));
         CGEventSetIntegerValueField(ev, kCGMouseEventDeltaY, llround(dy));
         NSArray* mods = [cmd[@"modifiers"] isKindOfClass:[NSArray class]] ? cmd[@"modifiers"] : nil;

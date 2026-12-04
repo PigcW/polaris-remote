@@ -112,6 +112,8 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
   const moveTimerRef = useRef<number | null>(null)
   const lastMouseNormRef = useRef<{ nx: number; ny: number }>({ nx: 0.5, ny: 0.5 })
   const pressedMouseButtonsRef = useRef<Set<string>>(new Set())
+  const relResidualRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 })
+  const pointerLockedRef = useRef(false)
   const [hasNativeFrame, setHasNativeFrame] = useState(false)
   const strokePointsRef = useRef<Array<{ nx: number; ny: number }>>([])
   const drawingRef = useRef(false)
@@ -133,6 +135,7 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
   const [creatingHeadlessDisplay, setCreatingHeadlessDisplay] = useState(false)
   const cursorRatioRef = useRef<{ rx: number; ry: number }>({ rx: 0.5, ry: 0.5 })
   const viewPanRef = useRef({ x: 0, y: 0 })
+  const triggerAutoPanRef = useRef<(() => void) | null>(null)
   const [annotColor, setAnnotColor] = useState('#FF3B30')
   const [annotWidth, setAnnotWidth] = useState(4)
   const [latencyNoticeDismissed, setLatencyNoticeDismissed] = useState(false)
@@ -292,14 +295,23 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
     )
   }, [session.isLoopback, session.playRemoteAudio, session.volume])
 
-  // Game Mouse Pointer Lock sync
+  // Game Mouse Pointer Lock sync (releasing Esc exits gameMouseMode cleanly so mouse can click toolbar)
   useEffect(() => {
     const onLockChange = () => {
-      setPointerLocked(document.pointerLockElement === containerRef.current)
+      const wasLocked = pointerLockedRef.current
+      const nowLocked = document.pointerLockElement === containerRef.current
+      pointerLockedRef.current = nowLocked
+      setPointerLocked(nowLocked)
+      if (!nowLocked) {
+        relResidualRef.current = { x: 0, y: 0 }
+        if (wasLocked && session.gameMouseMode) {
+          updateSession({ gameMouseMode: false })
+        }
+      }
     }
     document.addEventListener('pointerlockchange', onLockChange)
     return () => document.removeEventListener('pointerlockchange', onLockChange)
-  }, [])
+  }, [session.gameMouseMode, updateSession])
 
   useEffect(() => {
     if ((!session.gameMouseMode || session.mode === 'view') && document.pointerLockElement === containerRef.current) {
@@ -315,6 +327,10 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
         moveTimerRef.current = null
       }
       pendingMoveRef.current = null
+      relResidualRef.current = { x: 0, y: 0 }
+      if (document.pointerLockElement === containerRef.current) {
+        document.exitPointerLock?.()
+      }
       if (pressedModifiersRef.current.size > 0) {
         for (const code of pressedModifiersRef.current) {
           sendControlInput({ type: 'key_event', action: 'up', code, key: code, modifiers: [] })
@@ -332,6 +348,7 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
           })
         }
         pressedMouseButtonsRef.current.clear()
+        sendControlInput({ type: 'release_all_mouse' })
       }
     }
     const releaseGlobalMouseUp = (ev: MouseEvent) => {
@@ -410,16 +427,23 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
     setViewZoom(nextZoom)
   }
 
-  // Smooth cursor-follow panning loop when zoomed (>1x) or 1:1 actual viewport overflow
+  // Smooth cursor-follow panning loop when zoomed (>1x) or 1:1 actual viewport overflow (stops when converged)
   useEffect(() => {
     const canAutoPan =
       hasVisualFrame &&
       !panFollowLocked &&
       (viewZoom > 1 || session.windowMode === 'actual')
-    if (!canAutoPan) return
+    if (!canAutoPan) {
+      triggerAutoPanRef.current = null
+      return
+    }
     let rafId = 0
+    let disposed = false
     const clamp01 = (v: number) => Math.max(0, Math.min(1, v))
     const step = () => {
+      rafId = 0
+      if (disposed) return
+      let needNext = false
       if (!viewPanDragRef.current) {
         const { maxX, maxY } = getPanBounds(viewZoom)
         if (maxX > 0.5 || maxY > 0.5) {
@@ -435,13 +459,26 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
           if (Math.abs(nextX - cur.x) > 0.1 || Math.abs(nextY - cur.y) > 0.1) {
             viewPanRef.current = { x: nextX, y: nextY }
             setViewPan({ x: nextX, y: nextY })
+            needNext = Math.abs(targetX - nextX) > 0.1 || Math.abs(targetY - nextY) > 0.1
           }
         }
       }
-      rafId = window.requestAnimationFrame(step)
+      if (needNext && !disposed) {
+        rafId = window.requestAnimationFrame(step)
+      }
     }
-    rafId = window.requestAnimationFrame(step)
-    return () => window.cancelAnimationFrame(rafId)
+    const scheduleStep = () => {
+      if (!disposed && rafId === 0) {
+        rafId = window.requestAnimationFrame(step)
+      }
+    }
+    triggerAutoPanRef.current = scheduleStep
+    scheduleStep()
+    return () => {
+      disposed = true
+      triggerAutoPanRef.current = null
+      if (rafId !== 0) window.cancelAnimationFrame(rafId)
+    }
   }, [hasVisualFrame, panFollowLocked, session.windowMode, viewZoom])
 
   // Non-passive native wheel listener: Zoom-to-Cursor (Meta+wheel or View mode) + trackpad pinch-zoom + 2D pixel scroll
@@ -701,6 +738,7 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
           rx: Math.max(0, Math.min(1, (e.clientX - cRect.left) / cRect.width)),
           ry: Math.max(0, Math.min(1, (e.clientY - cRect.top) / cRect.height)),
         }
+        triggerAutoPanRef.current?.()
       }
     }
     if (session.mode === 'view' && viewPanDragRef.current) {
@@ -716,8 +754,11 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
     }
     if (pointerLocked && session.gameMouseMode && session.mode === 'control' && hasVisualFrame) {
       const speed = session.gameMouseSpeed ?? 1
-      const dx = Math.round(e.movementX * speed)
-      const dy = Math.round(e.movementY * speed)
+      const rawX = e.movementX * speed + relResidualRef.current.x
+      const rawY = e.movementY * speed + relResidualRef.current.y
+      const dx = Math.trunc(rawX)
+      const dy = Math.trunc(rawY)
+      relResidualRef.current = { x: rawX - dx, y: rawY - dy }
       if (dx !== 0 || dy !== 0) {
         sendControlInput({ type: 'mouse_move_relative', dx, dy })
       }

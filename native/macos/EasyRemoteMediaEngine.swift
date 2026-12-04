@@ -1,4 +1,5 @@
 import AVFoundation
+import AppKit
 import CoreGraphics
 import CoreImage
 import CoreMedia
@@ -21,6 +22,7 @@ struct EngineOptions {
   var jpegQuality: Double = 0.72
   var stillSkip: Bool = true
   var probeOnly: Bool = false
+  var screenshotOnly: Bool = false
 }
 
 func parseOptions() -> EngineOptions {
@@ -39,6 +41,8 @@ func parseOptions() -> EngineOptions {
     switch arg {
     case "--probe":
       opts.probeOnly = true
+    case "--screenshot":
+      opts.screenshotOnly = true
     case "--display-id":
       if let v = nextVal(), let n = UInt32(v) { opts.displayId = n }
     case "--width":
@@ -319,12 +323,38 @@ final class CaptureDelegate: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
   private var videoStillRefineItem: DispatchWorkItem?
   private var lastVideoPixelBuffer: CVPixelBuffer?
   private var lastAudioActiveNs: UInt64 = 0
+  private var displayAsleep: Bool = false
   var onNeedSharpRefresh: (() -> Void)?
 
   init(opts: EngineOptions, emitter: FrameEmitter, vtEncoder: VideoToolboxEncoder?) {
     self.opts = opts
     self.emitter = emitter
     self.vtEncoder = vtEncoder
+  }
+
+  func setDisplayAsleep(_ asleep: Bool) {
+    lastJpegLock.lock()
+    displayAsleep = asleep
+    if asleep {
+      videoStillRefineItem?.cancel()
+      videoStillRefineItem = nil
+      lastVideoPixelBuffer = nil
+    }
+    lastJpegLock.unlock()
+    if !asleep {
+      vtEncoder?.requestKeyframe()
+    }
+  }
+
+  func releaseCachedBuffers() {
+    lastJpegLock.lock()
+    videoStillRefineItem?.cancel()
+    videoStillRefineItem = nil
+    lastVideoPixelBuffer = nil
+    lastJpegPayload = nil
+    lastJpegLock.unlock()
+    sharpWorkItem?.cancel()
+    sharpWorkItem = nil
   }
 
   func hasEmittedFrame() -> Bool {
@@ -433,23 +463,32 @@ final class CaptureDelegate: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
     return false
   }
 
-  private func isAudioPacketSilent(_ pcmData: Data) -> Bool {
-    let sampleCount = pcmData.count / MemoryLayout<Int16>.size
-    if sampleCount <= 0 { return true }
-    var peak: Int32 = 0
-    pcmData.withUnsafeBytes { raw in
-      let samples = raw.bindMemory(to: Int16.self)
+  private func isFloatAudioSilent(_ buffers: UnsafeMutableAudioBufferListPointer, frameCount: Int, isNonInterleaved: Bool, channels: Int) -> Bool {
+    var peak: Float = 0.0
+    if isNonInterleaved && buffers.count >= 2,
+       let pL = buffers[0].mData?.assumingMemoryBound(to: Float.self),
+       let pR = buffers[1].mData?.assumingMemoryBound(to: Float.self) {
       var idx = 0
-      while idx < sampleCount {
-        let v = Int32(samples[idx])
-        let absV = v < 0 ? -v : v
-        if absV > peak { peak = absV }
-        if peak >= 12 { break }
+      while idx < frameCount {
+        let aL = fabsf(pL[idx])
+        let aR = fabsf(pR[idx])
+        let m = aL > aR ? aL : aR
+        if m > peak { peak = m }
+        if peak >= 0.0004 { break }
         idx += 4
+      }
+    } else if let p = buffers.first?.mData?.assumingMemoryBound(to: Float.self) {
+      let total = frameCount * channels
+      var idx = 0
+      while idx < total {
+        let a = fabsf(p[idx])
+        if a > peak { peak = a }
+        if peak >= 0.0004 { break }
+        idx += 4 * channels
       }
     }
     let nowNs = DispatchTime.now().uptimeNanoseconds
-    if peak >= 12 {
+    if peak >= 0.0004 {
       lastAudioActiveNs = nowNs
       return false
     }
@@ -462,7 +501,10 @@ final class CaptureDelegate: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
   func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
     guard CMSampleBufferIsValid(sampleBuffer) else { return }
     if type == .screen {
-      if isIdleOrEmptyScreenSample(sampleBuffer) { return }
+      lastJpegLock.lock()
+      let isAsleep = displayAsleep
+      lastJpegLock.unlock()
+      if isAsleep || isIdleOrEmptyScreenSample(sampleBuffer) { return }
       guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
       if opts.codec == "jpeg" {
         encodeBusyLock.lock()
@@ -517,8 +559,10 @@ final class CaptureDelegate: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
           guard let self = self else { return }
           self.lastJpegLock.lock()
           let cachedPb = self.lastVideoPixelBuffer
+          self.lastVideoPixelBuffer = nil
+          let asleepNow = self.displayAsleep
           self.lastJpegLock.unlock()
-          if let latest = cachedPb {
+          if !asleepNow, let latest = cachedPb {
             self.vtEncoder?.encode(pixelBuffer: latest, fps: Int32(self.opts.fps))
           }
         }
@@ -528,14 +572,13 @@ final class CaptureDelegate: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
         vtEncoder?.encode(pixelBuffer: pb, fps: Int32(opts.fps))
       }
     } else if type == .audio {
-      guard let pcmData = extractPcmInt16(sampleBuffer) else { return }
-      if !pcmData.isEmpty && !isAudioPacketSilent(pcmData) {
+      if let pcmData = extractPcmInt16IfAudible(sampleBuffer) {
         emitter.emit(packetType: 4, codecId: 4, payload: pcmData)
       }
     }
   }
 
-  private func extractPcmInt16(_ sb: CMSampleBuffer) -> Data? {
+  private func extractPcmInt16IfAudible(_ sb: CMSampleBuffer) -> Data? {
     guard let fmt = CMSampleBufferGetFormatDescription(sb),
           let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fmt)
     else { return nil }
@@ -575,6 +618,10 @@ final class CaptureDelegate: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
     let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
 
     if isFloat {
+      let ch = max(1, Int(asbd.mChannelsPerFrame))
+      if isFloatAudioSilent(buffers, frameCount: frameCount, isNonInterleaved: isNonInterleaved, channels: ch) {
+        return nil
+      }
       var out = Data(count: frameCount * 2 * MemoryLayout<Int16>.size)
       out.withUnsafeMutableBytes { outRaw in
         let dst = outRaw.bindMemory(to: Int16.self)
@@ -626,8 +673,73 @@ struct EasyRemoteMediaEngineMain {
     }
   }
 
+  static func printJson(_ dict: [String: Any]) {
+    if let data = try? JSONSerialization.data(withJSONObject: dict),
+       let str = String(data: data, encoding: .utf8) {
+      print(str)
+    }
+  }
+
+  static func runOneShotScreenshot(opts: EngineOptions) async {
+    guard CGPreflightScreenCaptureAccess() else {
+      printJson(["ok": false, "error": "screen_recording_permission_denied"])
+      return
+    }
+    do {
+      let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+      let matchedDisplay =
+        (opts.displayId != 0 ? content.displays.first(where: { $0.displayID == opts.displayId }) : nil) ??
+        content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ??
+        content.displays.first
+      guard let display = matchedDisplay else {
+        printJson(["ok": false, "error": "no_sc_display_available"])
+        return
+      }
+      let maxEdge = max(240, min(1920, opts.width))
+      let dw = max(1, display.width)
+      let dh = max(1, display.height)
+      let scale = Double(maxEdge) / Double(max(dw, dh))
+      let thumbW = max(2, Int(Double(dw) * min(1.0, scale)) & ~1)
+      let thumbH = max(2, Int(Double(dh) * min(1.0, scale)) & ~1)
+
+      let filter = SCContentFilter(display: display, excludingWindows: [])
+      let cfg = SCStreamConfiguration()
+      cfg.width = thumbW
+      cfg.height = thumbH
+      cfg.showsCursor = false
+      cfg.capturesAudio = false
+      if #available(macOS 14.0, *) {
+        let cgImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        let ciCtx = CIContext(options: [.useSoftwareRenderer: false])
+        let img = CIImage(cgImage: cgImg)
+        let q = min(0.92, max(0.35, opts.jpegQuality))
+        if let jpg = ciCtx.jpegRepresentation(
+          of: img,
+          colorSpace: CGColorSpaceCreateDeviceRGB(),
+          options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: q]
+        ) {
+          printJson([
+            "ok": true,
+            "dataUrl": "data:image/jpeg;base64,\(jpg.base64EncodedString())",
+            "width": Int(img.extent.width),
+            "height": Int(img.extent.height),
+            "matchedTarget": opts.displayId != 0 && display.displayID == opts.displayId,
+          ])
+          return
+        }
+      }
+      printJson(["ok": false, "error": "screenshot_unsupported"])
+    } catch {
+      printJson(["ok": false, "error": error.localizedDescription])
+    }
+  }
+
   static func main() async {
     let opts = parseOptions()
+    if opts.screenshotOnly {
+      await runOneShotScreenshot(opts: opts)
+      return
+    }
     if opts.probeOnly {
       let granted = CGPreflightScreenCaptureAccess()
       var count: UInt32 = 0
@@ -639,10 +751,7 @@ struct EasyRemoteMediaEngineMain {
         "activeDisplayCount": Int(count),
         "codecs": ["h264", "hevc", "hevc_444", "hevc_hdr10", "jpeg", "pcm_s16le_48k_2ch"]
       ]
-      if let data = try? JSONSerialization.data(withJSONObject: payload),
-         let str = String(data: data, encoding: .utf8) {
-        print(str)
-      }
+      printJson(payload)
       return
     }
 
@@ -702,6 +811,9 @@ struct EasyRemoteMediaEngineMain {
         cfg.colorSpaceName = CGColorSpace.itur_2020
       } else if !opts.audioOnly && opts.colorMode == "truecolor" {
         cfg.pixelFormat = kCVPixelFormatType_444YpCbCr8BiPlanarFullRange
+      } else if !opts.audioOnly && opts.codec != "jpeg" {
+        // Native NV12 avoids extra 4K BGRA -> YUV GPU conversion before VideoToolbox encoding
+        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
       } else {
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
       }
@@ -740,6 +852,18 @@ struct EasyRemoteMediaEngineMain {
       if opts.captureAudio || opts.audioOnly {
         try stream.addStreamOutput(delegate, type: .audio, sampleHandlerQueue: audioQueue)
       }
+      let wsCenter = NSWorkspace.shared.notificationCenter
+      let sleepObs = wsCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: nil) { _ in
+        delegate.setDisplayAsleep(true)
+      }
+      let wakeObs = wsCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: nil) { _ in
+        delegate.setDisplayAsleep(false)
+      }
+      defer {
+        wsCenter.removeObserver(sleepObs)
+        wsCenter.removeObserver(wakeObs)
+      }
+
       try await stream.startCapture()
 
       emitter.emitStatus([
@@ -828,6 +952,7 @@ struct EasyRemoteMediaEngineMain {
           ])
         } else if cmd == "stop" {
           try? await stream.stopCapture()
+          delegate.releaseCachedBuffers()
           vtEncoder?.invalidate()
           break
         }

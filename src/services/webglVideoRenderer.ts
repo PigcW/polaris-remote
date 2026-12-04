@@ -78,7 +78,7 @@ export class WebGLVideoRenderer {
         stencil: false,
         desynchronized: true,
         preserveDrawingBuffer: false,
-        powerPreference: 'high-performance',
+        powerPreference: 'default',
       }) as WebGL2RenderingContext | null
 
       if (gl && this.initProgram(gl)) {

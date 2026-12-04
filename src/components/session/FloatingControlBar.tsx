@@ -398,7 +398,7 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
           setTopHoverReveal(true)
         }}
         title="移入顶部边缘显示工具栏（快捷键 Ctrl+Opt+G）"
-        className="fixed left-1/2 top-0 z-50 flex h-3 w-56 -translate-x-1/2 cursor-pointer items-start justify-center"
+        className="er-no-drag pointer-events-auto fixed left-1/2 top-0 z-50 flex h-5 w-72 -translate-x-1/2 cursor-pointer items-start justify-center"
       >
         <span className="mt-0.5 h-1 w-14 rounded-full bg-white/35 transition hover:bg-[#34D399]" />
       </div>
@@ -425,7 +425,7 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
           transform: dockTransform,
           opacity: ballDockSide && !ballHovered ? 0.72 : 1,
         }}
-        className="fixed z-50 transition-all duration-150"
+        className="er-no-drag pointer-events-auto fixed z-50 cursor-default transition-all duration-150"
       >
         <button
           onMouseDown={startFloatingBallDrag}
@@ -448,20 +448,23 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
       }}
       onMouseLeave={() => {
         if (session.fullscreen && session.hideFloatingBallInFullscreen && !openPopover && !confirmDisconnect) {
-          hideTimerRef.current = window.setTimeout(() => setTopHoverReveal(false), 1200)
+          hideTimerRef.current = window.setTimeout(() => setTopHoverReveal(false), 1800)
         }
       }}
       style={{
         transform: `translate(calc(-50% + ${toolbarOffset.x}px), ${toolbarOffset.y}px)`,
       }}
-      className={`fixed left-1/2 z-50 w-max max-w-[calc(100vw-24px)] select-none ${
+      className={`er-no-drag pointer-events-auto fixed left-1/2 z-50 w-max max-w-[calc(100vw-24px)] cursor-default select-none ${
         hasTopTabBar ? 'top-12' : 'top-3'
       }`}
     >
       {/* Main Dark Glass Toolbar */}
       <div
         onMouseDown={(e) => {
-          if ((e.target as HTMLElement).tagName !== 'INPUT') e.preventDefault()
+          e.stopPropagation()
+          if (!(e.target as HTMLElement).closest('input, select, textarea, button, [role="slider"]')) {
+            e.preventDefault()
+          }
         }}
         className="flex transform-gpu flex-nowrap items-center gap-1 whitespace-nowrap rounded-full border border-white/[0.12] bg-[#0C0D10]/94 px-3 py-1.5 text-[#F4F5F7] shadow-[0_18px_40px_rgba(0,0,0,0.65)]"
       >
@@ -1640,7 +1643,7 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
 
       {/* HDR vs TrueColor Authentic Conflict Modal */}
       {conflictModal && (
-        <div className="er-backdrop-in fixed inset-0 z-[70] flex items-center justify-center bg-black/55 backdrop-blur-sm">
+        <div className="er-backdrop-in er-no-drag fixed inset-0 z-[70] flex items-center justify-center bg-black/55 backdrop-blur-sm">
           <div className="er-pop-in w-[380px] rounded-2xl border border-white/[0.12] bg-[#111827]/95 p-6 text-[#F8FAFC] shadow-[0_24px_60px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.10)] backdrop-blur-xl">
             <h3 className="font-display text-[16px] font-semibold">
               {conflictModal === 'enableTrueColor' ? '无法开启真彩' : '无法开启 HDR'}
@@ -1685,7 +1688,7 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
 
       {/* Disconnect Confirmation Dialog (mirroring Screen.Window.Quit) */}
       {confirmDisconnect && (
-        <div className="er-backdrop-in fixed inset-0 z-[75] flex items-center justify-center bg-black/55 backdrop-blur-sm">
+        <div className="er-backdrop-in er-no-drag fixed inset-0 z-[75] flex items-center justify-center bg-black/55 backdrop-blur-sm">
           <div className="er-pop-in w-[360px] rounded-2xl border border-white/[0.12] bg-[#111827]/95 p-6 text-[#F8FAFC] shadow-[0_24px_60px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.10)] backdrop-blur-xl">
             <h3 className="font-display text-[16px] font-semibold">退出远程连接</h3>
             <p className="mt-2 text-[13px] leading-relaxed text-[#94A3B8]">
