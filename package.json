@@ -1,7 +1,7 @@
 {
   "name": "easyremote",
   "private": true,
-  "version": "1.0.5",
+  "version": "1.0.6",
   "type": "module",
   "main": "electron/main.cjs",
   "bin": {
@@ -13,7 +13,7 @@
     "service": "node runtime/service.mjs",
     "host:server": "node runtime/hostServer.mjs",
     "cli": "node cli/easyremote-cli.mjs",
-    "build:native": "mkdir -p native/bin && clang++ -std=c++17 -O2 -ObjC++ -fobjc-arc -shared -undefined dynamic_lookup -I/opt/homebrew/include/node native/macos/easyremote_input_addon.mm -o native/bin/easyremote_input.node -framework ApplicationServices -framework AppKit -framework CoreFoundation -framework CoreAudio -framework IOKit && swiftc -O native/macos/EasyRemoteInputHelper.swift -o native/bin/easyremote-input-helper -framework ApplicationServices -framework AppKit && swiftc -O -parse-as-library native/macos/EasyRemoteMediaEngine.swift -o native/bin/easyremote-media-engine -framework ScreenCaptureKit -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreImage -framework CoreGraphics -framework AVFoundation -framework AppKit -framework Foundation",
+    "build:native": "mkdir -p native/bin && ARCH=$(uname -m) && clang++ -std=c++17 -O2 -mmacosx-version-min=13.0 -ObjC++ -fobjc-arc -shared -undefined dynamic_lookup -I/opt/homebrew/include/node native/macos/easyremote_input_addon.mm -o native/bin/easyremote_input.node -framework ApplicationServices -framework AppKit -framework CoreFoundation -framework CoreAudio -framework IOKit && swiftc -O -target ${ARCH}-apple-macos13.0 native/macos/EasyRemoteInputHelper.swift -o native/bin/easyremote-input-helper -framework ApplicationServices -framework AppKit && swiftc -O -target ${ARCH}-apple-macos13.0 -parse-as-library native/macos/EasyRemoteMediaEngine.swift -o native/bin/easyremote-media-engine -framework ScreenCaptureKit -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreImage -framework CoreGraphics -framework AVFoundation -framework AppKit -framework Foundation",
     "pack:mac": "bash scripts/pack-mac-app.sh",
     "install:launchd": "bash scripts/install-launchd.sh",
     "install:daemon": "node scripts/install-macos-daemon.mjs",

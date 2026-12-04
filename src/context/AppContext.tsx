@@ -1808,6 +1808,24 @@ export const AppProvider: React.FC<{
             ss.frameRate || 60
           )
         }
+        if (pkt.status && pkt.status.ok === false) {
+          if (
+            pkt.streamId === 'main-remote' ||
+            (activeHostNativeStreamIdRef.current && pkt.streamId === activeHostNativeStreamIdRef.current)
+          ) {
+            console.warn(
+              '[NativeMedia] main-remote stream exited unexpectedly, resuming WebRTC fallback video:',
+              pkt.status.error || pkt.status.event || 'unknown'
+            )
+            activeHostNativeStreamIdRef.current = null
+            void hostRtc.setHostVideoPaused(false)
+          } else if (
+            pkt.streamId === 'main-audio' ||
+            (activeHostAudioStreamIdRef.current && pkt.streamId === activeHostAudioStreamIdRef.current)
+          ) {
+            activeHostAudioStreamIdRef.current = null
+          }
+        }
         return
       }
       if (pkt.packetType === 6) {

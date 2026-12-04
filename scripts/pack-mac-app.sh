@@ -60,6 +60,26 @@ fi
 echo "1) 构建原生媒体与输入辅助二进制..."
 npm run build:native
 
+echo "1b) 校验原生二进制最低兼容 macOS 版本 (minos <= 13.0)..."
+for bin in \
+  "$ROOT_DIR/native/bin/easyremote_input.node" \
+  "$ROOT_DIR/native/bin/easyremote-input-helper" \
+  "$ROOT_DIR/native/bin/easyremote-media-engine" \
+  "$ROOT_DIR/native/bin/easyremote-terminal-host"; do
+  [ -f "$bin" ] || continue
+  minos="$(otool -l "$bin" | awk '/cmd LC_BUILD_VERSION/{f=1} f && $1=="minos"{print $2; exit}')"
+  if [ -z "$minos" ]; then
+    echo "错误：$bin 缺少 LC_BUILD_VERSION minos 字段，拒绝打包！"
+    exit 1
+  fi
+  major="${minos%%.*}"
+  if [ "$major" -gt 13 ]; then
+    echo "错误：$bin 部署目标为 macOS $minos（高于 13.0），会导致旧版 macOS 启动闪退/黑屏，拒绝打包！"
+    exit 1
+  fi
+  echo "  [OK] $(basename "$bin") -> minos $minos"
+done
+
 echo "2) 构建前端生产包 (版本: $RESOLVED_EDITION · 默认云端信令: $DEFAULT_CLOUD_SIGNAL)..."
 POLARIS_EDITION="$RESOLVED_EDITION" \
 VITE_DEFAULT_SIGNALING_URL="$DEFAULT_CLOUD_SIGNAL" \

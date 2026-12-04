@@ -1181,6 +1181,18 @@ async function testTrue4kMediaPipelineContracts() {
   assert.match(rtcSrc, /setHostVideoPaused\s*\(/)
   assert.match(appCtxSrc, /setWindowContentProtection/)
 
+  // 2d. macOS deployment target (minos <= 13.0) & main-remote crash fallback to WebRTC
+  const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'))
+  assert.match(rootPkg.scripts['build:native'], /-mmacosx-version-min=13\.0/)
+  assert.match(rootPkg.scripts['build:native'], /apple-macos13\.0/)
+  const packMacSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'pack-mac-app.sh'), 'utf8')
+  assert.match(packMacSrc, /LC_BUILD_VERSION/)
+  assert.match(packMacSrc, /minos/)
+  assert.match(
+    appCtxSrc,
+    /pkt\.streamId === 'main-remote'[\s\S]*?activeHostNativeStreamIdRef\.current = null[\s\S]*?hostRtc\.setHostVideoPaused\(false\)/
+  )
+
   // 3. Bit-for-bit verification of 6-byte tunnel-ws header & 12-byte 0xE5 0x52 60KB fragment reassembly
   const payload = crypto.randomBytes(400 * 1024)
   const seq = 42
