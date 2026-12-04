@@ -162,3 +162,29 @@ async function testCustomRelayImportAndEncryptedStorage() {
 }
 
 await testCustomRelayImportAndEncryptedStorage()
+
+async function testDecoupledCommercialExtensionHook() {
+  const { loadCommercialExtension } = await import('../server/modules/commercialExtension.mjs')
+
+  // Missing private module -> community mode (no crash, no broken imports)
+  const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'polaris-community-test-'))
+  try {
+    const community = await loadCommercialExtension({ rootDir: emptyDir })
+    assert.equal(community.enabled, false)
+    assert.equal(community.edition, 'community')
+    assert.equal(await community.handleHttpRoutes({}, {}, '/api/v1/commercial/status'), false)
+  } finally {
+    fs.rmSync(emptyDir, { recursive: true, force: true })
+  }
+
+  // Private directory present in local workspace -> commercial mode loads dynamically
+  if (fs.existsSync(path.join(process.cwd(), 'private', 'commercial', 'index.mjs'))) {
+    const commercial = await loadCommercialExtension({ rootDir: process.cwd() })
+    assert.equal(commercial.enabled, true)
+    assert.equal(commercial.edition, 'commercial')
+  }
+
+  console.log('[PASS] Relay 4. Decoupled commercial extension fallback (community vs private)')
+}
+
+await testDecoupledCommercialExtensionHook()

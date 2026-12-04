@@ -27,6 +27,7 @@ import { createTunnelRelay } from './modules/tunnelRelay.mjs'
 import { createSecondScreenHub } from './modules/secondScreenHub.mjs'
 import { createLocalActionApi } from './modules/localActionApi.mjs'
 import { startDiscoveryBeacon } from './modules/discoveryBeacon.mjs'
+import { loadCommercialExtension } from './modules/commercialExtension.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 let APP_VERSION = '1.0.1'
@@ -165,6 +166,7 @@ const updateService = createUpdateService({
 })
 
 const relayPool = createRelayPoolService(process.env)
+const commercialExt = await loadCommercialExtension()
 
 broadcastPeers = () => {
   const list = Array.from(peersByClientId.values())
@@ -340,6 +342,7 @@ const server = http.createServer(async (req, res) => {
       return sendHttpJson(res, 200, {
         ok: true,
         service: 'easyremote-signaling',
+        edition: commercialExt.edition,
         version: APP_VERSION,
         turnEnabled: relayPool.hasAnyTurn(),
         authMode: 'account',
@@ -349,6 +352,7 @@ const server = http.createServer(async (req, res) => {
     return sendHttpJson(res, 200, {
       ok: true,
       service: 'easyremote-signaling',
+      edition: commercialExt.edition,
       version: APP_VERSION,
       port: PORT,
       clients: peersByClientId.size,
@@ -375,6 +379,16 @@ const server = http.createServer(async (req, res) => {
 
   if (await secondScreenHub.handleProtectedHttpRoutes(req, res, pathname, reqUrl)) return
   if (await authService.handleAuthHttpRoutes(req, res, pathname, reqUrl)) return
+  if (
+    await commercialExt.handleHttpRoutes(req, res, pathname, reqUrl, {
+      authService,
+      relayPool,
+      sendHttpJson,
+      readBodyJson,
+    })
+  ) {
+    return
+  }
 
   if (pathname === API_PATHS.DEVICE_LIST && req.method === 'GET') {
     return sendHttpJson(res, 200, {
