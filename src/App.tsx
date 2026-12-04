@@ -51,7 +51,7 @@ const ControlledStatusBanner: React.FC = () => {
   return (
     <div className="fixed bottom-4 right-4 z-[85] flex flex-col items-end gap-2">
       {expanded && (
-        <div className="w-[340px] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)]/95 p-3.5 text-[var(--er-text)] shadow-[var(--er-popover-shadow)] backdrop-blur-md">
+        <div className="w-[340px] max-w-[calc(100vw-24px)] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)]/95 p-3.5 text-[var(--er-text)] shadow-[var(--er-popover-shadow)] backdrop-blur-md">
           <div className="mb-2.5 flex items-center justify-between border-b border-[var(--er-border)] pb-2">
             <span className="text-[12px] font-semibold text-[var(--er-text)]">
               当前接入本机的远控端 ({controlledSessions.length})
@@ -152,8 +152,8 @@ const IncomingAssistModal: React.FC = () => {
   if (!incomingRequest) return null
   const isWebGesture = incomingRequest.reason === 'web_gesture'
   return (
-    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/45 backdrop-blur-sm">
-      <div className="w-[400px] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-6 shadow-[var(--er-popover-shadow)]">
+    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/45 p-3 backdrop-blur-sm">
+      <div className="w-[400px] max-w-[calc(100vw-24px)] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-6 shadow-[var(--er-popover-shadow)]">
         <h3 className="text-[16px] font-semibold text-[var(--er-text)]">
           {isWebGesture ? '浏览器端需授权屏幕共享' : '收到远程协助请求'}
         </h3>
@@ -252,7 +252,7 @@ const MainShell: React.FC = () => {
   const { activeTab } = useApp()
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--er-sidebar)] text-[var(--er-text)]">
+    <div className="flex h-[100dvh] w-screen flex-col overflow-hidden bg-[var(--er-sidebar)] text-[var(--er-text)]">
       <TitleBar />
       <div className="flex min-h-0 flex-1">
         <Sidebar />
@@ -417,7 +417,7 @@ const StandaloneTerminalWindow: React.FC = () => {
   }
 
   return (
-    <div className="h-screen w-screen overflow-hidden bg-[#050608]">
+    <div className="h-[100dvh] w-screen overflow-hidden bg-[#050608]">
       <TerminalWorkspace
         standalone
         deviceName={targetName}
@@ -691,7 +691,7 @@ const StandaloneChromeWindow: React.FC = () => {
   }
 
   return (
-    <div className="h-screen w-screen overflow-hidden bg-[#050608]">
+    <div className="h-[100dvh] w-screen overflow-hidden bg-[#050608]">
       <ChromeWorkspace
         standalone
         deviceName={targetName}
@@ -718,7 +718,7 @@ const StandaloneDesktopShell: React.FC<{ targetName: string; pipMode?: boolean }
   }, [pipMode, targetName])
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden bg-[#050608]">
+    <div className="relative h-[100dvh] w-screen overflow-hidden bg-[#050608]">
       {!activeSession && (
         <div className="flex h-full w-full flex-col items-center justify-center text-[#F4F5F7]">
           <Loader2 className="h-8 w-8 animate-spin text-[#5E97FF]" />

@@ -109,6 +109,7 @@ const IPC_CHANNELS = {
   REMOTE_PORT_CLOSE: 'native:remotePortClose',
   SET_PREVENT_SLEEP: 'native:setPreventSleep',
   LOCK_SCREEN: 'native:lockScreen',
+  GET_DAEMON_STATUS: 'native:getDaemonStatus',
   GET_LOCAL_ACTION_TOKEN: 'native:getLocalActionToken',
   UPDATE_GET_STATE: 'native:updateGetState',
   UPDATE_CHECK: 'native:updateCheck',

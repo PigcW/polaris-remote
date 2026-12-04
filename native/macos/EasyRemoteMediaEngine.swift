@@ -21,6 +21,7 @@ struct EngineOptions {
   var audioOnly: Bool = false
   var jpegQuality: Double = 0.72
   var stillSkip: Bool = true
+  var showsCursor: Bool = false
   var probeOnly: Bool = false
   var screenshotOnly: Bool = false
 }
@@ -70,6 +71,8 @@ func parseOptions() -> EngineOptions {
       if let v = nextVal(), let d = Double(v) { opts.jpegQuality = min(0.95, max(0.2, d)) }
     case "--still-skip":
       if let v = nextVal() { opts.stillSkip = (v != "0" && v.lowercased() != "false") }
+    case "--shows-cursor":
+      if let v = nextVal() { opts.showsCursor = (v == "1" || v.lowercased() == "true") }
     default:
       break
     }
@@ -82,8 +85,13 @@ final class FrameEmitter: @unchecked Sendable {
   private let lock = NSLock()
   private let startNs = DispatchTime.now().uptimeNanoseconds
 
-  func emit(packetType: UInt8, codecId: UInt8, payload: Data) {
-    let tsMs = UInt32((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000)
+  var elapsedTime: CMTime {
+    CMTime(value: Int64(DispatchTime.now().uptimeNanoseconds - startNs), timescale: 1_000_000_000)
+  }
+
+  func emit(packetType: UInt8, codecId: UInt8, payload: Data, pts: CMTime? = nil) {
+    let ms = CMTimeConvertScale(pts ?? elapsedTime, timescale: 1000, method: .roundTowardZero)
+    let tsMs = UInt32(truncatingIfNeeded: ms.value)
     var header = Data(count: 12)
     header[0] = 0x45  // 'E'
     header[1] = 0x52  // 'R'
@@ -117,7 +125,8 @@ final class VideoToolboxEncoder {
   private(set) var trueColorActive: Bool = false
   private(set) var hdrActive: Bool = false
   private var forceKeyframeNext = true
-  private var ptsCounter: Int64 = 0
+  private let sessionLock = NSLock()
+  private var frameRate: Int32
 
   init(
     width: Int32,
@@ -130,6 +139,7 @@ final class VideoToolboxEncoder {
     emitter: FrameEmitter
   ) {
     self.emitter = emitter
+    self.frameRate = fps
     let effectiveHevc = hdr || colorMode == "truecolor" || codec == "hevc"
     self.codec = effectiveHevc ? "hevc" : codec
     if hdr {
@@ -159,7 +169,7 @@ final class VideoToolboxEncoder {
       VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
       VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
       VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
-      VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanFalse)
+      VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
       VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
       let bytesPerSec = max(250_000, Int(Double(bitrate) * 1.5 / 8.0))
       VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_DataRateLimits, value: [bytesPerSec, 1] as CFArray)
@@ -193,6 +203,8 @@ final class VideoToolboxEncoder {
   }
 
   func updateBitrateAndFps(bitrate: Int32?, fps: Int32?) {
+    sessionLock.lock()
+    defer { sessionLock.unlock() }
     guard let sess = session else { return }
     if let br = bitrate {
       let clampedBr = min(120_000_000, max(500_000, br))
@@ -202,6 +214,7 @@ final class VideoToolboxEncoder {
     }
     if let fr = fps {
       let clamped = max(5, min(144, fr))
+      frameRate = clamped
       VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: clamped as CFNumber)
       VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (clamped * 10) as CFNumber)
     }
@@ -209,14 +222,17 @@ final class VideoToolboxEncoder {
   }
 
   func requestKeyframe() {
+    sessionLock.lock()
+    defer { sessionLock.unlock() }
     forceKeyframeNext = true
   }
 
-  func encode(pixelBuffer: CVPixelBuffer, fps: Int32) {
+  func encode(pixelBuffer: CVPixelBuffer) {
+    sessionLock.lock()
+    defer { sessionLock.unlock() }
     guard let sess = session else { return }
-    let pts = CMTime(value: ptsCounter, timescale: fps)
-    let dur = CMTime(value: 1, timescale: fps)
-    ptsCounter += 1
+    let pts = emitter.elapsedTime
+    let dur = CMTime(value: 1, timescale: frameRate)
 
     var frameProps: CFDictionary?
     if forceKeyframeNext {
@@ -235,6 +251,8 @@ final class VideoToolboxEncoder {
   }
 
   func invalidate() {
+    sessionLock.lock()
+    defer { sessionLock.unlock() }
     if let sess = session {
       VTCompressionSessionCompleteFrames(sess, untilPresentationTimeStamp: .invalid)
       VTCompressionSessionInvalidate(sess)
@@ -303,7 +321,7 @@ final class VideoToolboxEncoder {
       offset += nalLen
     }
 
-    encoder.emitter.emit(packetType: isKey ? 1 : 2, codecId: encoder.codecId, payload: out)
+    encoder.emitter.emit(packetType: isKey ? 1 : 2, codecId: encoder.codecId, payload: out, pts: CMSampleBufferGetPresentationTimeStamp(sb))
   }
 }
 
@@ -355,6 +373,23 @@ final class CaptureDelegate: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
     lastJpegLock.unlock()
     sharpWorkItem?.cancel()
     sharpWorkItem = nil
+  }
+
+  func needsKeyframeSnapshot() -> Bool {
+    lastJpegLock.lock()
+    defer { lastJpegLock.unlock() }
+    return !displayAsleep && (emittedFrameCount == 0 || (vtEncoder != nil && lastVideoPixelBuffer == nil))
+  }
+
+  func emitCachedVideoKeyframe() -> Bool {
+    lastJpegLock.lock()
+    let asleepNow = displayAsleep
+    let cachedPb = lastVideoPixelBuffer
+    lastJpegLock.unlock()
+    if asleepNow { return false }
+    guard let pb = cachedPb, let vt = vtEncoder else { return false }
+    vt.encode(pixelBuffer: pb)
+    return true
   }
 
   func hasEmittedFrame() -> Bool {
@@ -437,7 +472,7 @@ final class CaptureDelegate: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
     lastJpegLock.lock()
     emittedFrameCount += 1
     lastJpegLock.unlock()
-    vt.encode(pixelBuffer: pb, fps: Int32(opts.fps))
+    vt.encode(pixelBuffer: pb)
   }
 
   private func isIdleOrEmptyScreenSample(_ sampleBuffer: CMSampleBuffer) -> Bool {
@@ -456,9 +491,6 @@ final class CaptureDelegate: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
       if frameStatus == .idle || frameStatus == .blank || frameStatus == .suspended {
         return true
       }
-    }
-    if let dirty = info[.dirtyRects] as? [Any], dirty.isEmpty {
-      return true
     }
     return false
   }
@@ -563,19 +595,103 @@ final class CaptureDelegate: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
           let asleepNow = self.displayAsleep
           self.lastJpegLock.unlock()
           if !asleepNow, let latest = cachedPb {
-            self.vtEncoder?.encode(pixelBuffer: latest, fps: Int32(self.opts.fps))
+            self.vtEncoder?.encode(pixelBuffer: latest)
           }
         }
         videoStillRefineItem = refineWork
         DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.18, execute: refineWork)
         lastJpegLock.unlock()
-        vtEncoder?.encode(pixelBuffer: pb, fps: Int32(opts.fps))
+        vtEncoder?.encode(pixelBuffer: pb)
       }
     } else if type == .audio {
-      if let pcmData = extractPcmInt16IfAudible(sampleBuffer) {
-        emitter.emit(packetType: 4, codecId: 4, payload: pcmData)
+      if let pcmData = extractPcmInt16IfAudible(sampleBuffer),
+         let adpcmData = encodeStereoImaAdpcm(pcmData) {
+        emitter.emit(packetType: 4, codecId: 7, payload: adpcmData)
       }
     }
+  }
+
+  private static let imaIndexTable: [Int32] = [
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8,
+  ]
+
+  private static let imaStepTable: [Int32] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31,
+    34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+    157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658,
+    724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024,
+    3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+  ]
+
+  @inline(__always)
+  private func encodeImaSample(_ sample: Int32, predictor: inout Int32, index: inout Int32) -> UInt8 {
+    let step = Self.imaStepTable[Int(index)]
+    var diff = sample - predictor
+    var code: Int32 = 0
+    if diff < 0 {
+      code = 8
+      diff = -diff
+    }
+    var delta = step >> 3
+    if diff >= step {
+      code |= 4
+      diff -= step
+      delta += step
+    }
+    let step2 = step >> 1
+    if diff >= step2 {
+      code |= 2
+      diff -= step2
+      delta += step2
+    }
+    let step4 = step >> 2
+    if diff >= step4 {
+      code |= 1
+      delta += step4
+    }
+    if (code & 8) != 0 {
+      predictor -= delta
+    } else {
+      predictor += delta
+    }
+    if predictor > 32767 { predictor = 32767 }
+    else if predictor < -32768 { predictor = -32768 }
+    index += Self.imaIndexTable[Int(code)]
+    if index < 0 { index = 0 }
+    else if index > 88 { index = 88 }
+    return UInt8(code & 0x0F)
+  }
+
+  /// Compresses interleaved stereo Int16 PCM (1.54 Mbps) into 4:1 stereo IMA-ADPCM (384 kbps).
+  private func encodeStereoImaAdpcm(_ pcm: Data) -> Data? {
+    let frameCount = pcm.count / 4
+    guard frameCount >= 1 else { return nil }
+    var out = Data(count: 12 + (frameCount - 1))
+    pcm.withUnsafeBytes { rawIn in
+      let samples = rawIn.bindMemory(to: Int16.self)
+      var leftPred = Int32(samples[0])
+      var rightPred = Int32(samples[1])
+      var leftIdx: Int32 = 0
+      var rightIdx: Int32 = 0
+      out.withUnsafeMutableBytes { rawOut in
+        guard let p = rawOut.baseAddress else { return }
+        p.storeBytes(of: Int16(leftPred).littleEndian, toByteOffset: 0, as: Int16.self)
+        p.storeBytes(of: UInt8(0), toByteOffset: 2, as: UInt8.self)
+        p.storeBytes(of: UInt8(0), toByteOffset: 3, as: UInt8.self)
+        p.storeBytes(of: Int16(rightPred).littleEndian, toByteOffset: 4, as: Int16.self)
+        p.storeBytes(of: UInt8(0), toByteOffset: 6, as: UInt8.self)
+        p.storeBytes(of: UInt8(0), toByteOffset: 7, as: UInt8.self)
+        p.storeBytes(of: UInt32(frameCount).littleEndian, toByteOffset: 8, as: UInt32.self)
+        for i in 1..<frameCount {
+          let lCode = encodeImaSample(Int32(samples[i * 2]), predictor: &leftPred, index: &leftIdx)
+          let rCode = encodeImaSample(Int32(samples[i * 2 + 1]), predictor: &rightPred, index: &rightIdx)
+          p.storeBytes(of: lCode | (rCode << 4), toByteOffset: 12 + (i - 1), as: UInt8.self)
+        }
+      }
+    }
+    return out
   }
 
   private func extractPcmInt16IfAudible(_ sb: CMSampleBuffer) -> Data? {
@@ -680,6 +796,13 @@ struct EasyRemoteMediaEngineMain {
     }
   }
 
+  static func privacyExcludedWindows(from content: SCShareableContent) -> [SCWindow] {
+    return content.windows.filter { win in
+      guard let title = win.title else { return false }
+      return title.contains("PolarisPrivacyCurtain")
+    }
+  }
+
   static func runOneShotScreenshot(opts: EngineOptions) async {
     guard CGPreflightScreenCaptureAccess() else {
       printJson(["ok": false, "error": "screen_recording_permission_denied"])
@@ -702,7 +825,8 @@ struct EasyRemoteMediaEngineMain {
       let thumbW = max(2, Int(Double(dw) * min(1.0, scale)) & ~1)
       let thumbH = max(2, Int(Double(dh) * min(1.0, scale)) & ~1)
 
-      let filter = SCContentFilter(display: display, excludingWindows: [])
+      let excluded = privacyExcludedWindows(from: content)
+      let filter = SCContentFilter(display: display, excludingWindows: excluded)
       let cfg = SCStreamConfiguration()
       cfg.width = thumbW
       cfg.height = thumbH
@@ -777,7 +901,8 @@ struct EasyRemoteMediaEngineMain {
         exit(1)
       }
 
-      let filter = SCContentFilter(display: display, excludingWindows: [])
+      let excluded = privacyExcludedWindows(from: content)
+      let filter = SCContentFilter(display: display, excludingWindows: excluded)
       let cfg = SCStreamConfiguration()
       if opts.audioOnly {
         cfg.width = 64
@@ -799,7 +924,7 @@ struct EasyRemoteMediaEngineMain {
         cfg.width = capW
         cfg.height = capH
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: Int32(opts.fps))
-        cfg.showsCursor = true
+        cfg.showsCursor = opts.showsCursor
         cfg.capturesAudio = opts.captureAudio
         if #available(macOS 14.0, *), opts.codec != "jpeg" {
           cfg.captureResolution = .best
@@ -817,7 +942,7 @@ struct EasyRemoteMediaEngineMain {
       } else {
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
       }
-      cfg.queueDepth = 1
+      cfg.queueDepth = 4
       cfg.excludesCurrentProcessAudio = true
       cfg.sampleRate = 48000
       cfg.channelCount = 2
@@ -882,6 +1007,7 @@ struct EasyRemoteMediaEngineMain {
         "hdr": opts.hdr,
         "hdrActive": vtEncoder?.hdrActive ?? false,
         "maxGopSec": 10,
+        "showsCursor": opts.showsCursor,
         "audio": opts.captureAudio,
         "audioOnly": opts.audioOnly
       ])
@@ -906,8 +1032,10 @@ struct EasyRemoteMediaEngineMain {
           vtEncoder?.requestKeyframe()
           if opts.codec == "jpeg" {
             delegate.reemitLastJpeg()
+          } else if !opts.audioOnly && delegate.emitCachedVideoKeyframe() {
+            continue
           }
-          if !opts.audioOnly && !delegate.hasEmittedFrame() {
+          if !opts.audioOnly && delegate.needsKeyframeSnapshot() {
             await captureInitialFrame(display: display, filter: filter, cfg: cfg, delegate: delegate)
           }
         } else if cmd == "reconfigure" {
@@ -936,6 +1064,12 @@ struct EasyRemoteMediaEngineMain {
             cfg.height = capH & ~1
             needStreamUpdate = true
           }
+          if let sc = (json["showsCursor"] as? NSNumber)?.boolValue, !opts.audioOnly {
+            if cfg.showsCursor != sc {
+              cfg.showsCursor = sc
+              needStreamUpdate = true
+            }
+          }
           if needStreamUpdate {
             try? await stream.updateConfiguration(cfg)
             if !opts.audioOnly {
@@ -948,7 +1082,8 @@ struct EasyRemoteMediaEngineMain {
             "width": cfg.width,
             "height": cfg.height,
             "bitrate": Int(newBr ?? Int32(opts.bitrate)),
-            "fps": Int(newFps ?? Int32(opts.fps))
+            "fps": Int(newFps ?? Int32(opts.fps)),
+            "showsCursor": cfg.showsCursor
           ])
         } else if cmd == "stop" {
           try? await stream.stopCapture()

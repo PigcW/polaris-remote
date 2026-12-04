@@ -112,6 +112,7 @@ export type VideoFps = 30 | 60 | 120 | 144
 export type ResolutionMode = 'controller' | 'controlled' | 'custom'
 export type ColorMode = 'normal' | 'trueColor'
 export type MouseMode = 'smart' | 'controller' | 'controlled'
+export type TouchInputMode = 'pointer' | 'touch'
 export type WindowMode = 'fill' | 'adaptive' | 'actual' | 'small'
 export type PrivacyMode = 'off' | 'blank' | 'closeScreen' | 'screensaver'
 
@@ -132,6 +133,8 @@ export interface PasteFileTransferState {
 export type TransportPath = 'p2p-lan' | 'p2p-ice' | 'relay-turn' | 'relay-tcp' | 'native-hw' | 'loopback'
 
 export interface LiveStreamStats {
+  iceProtocol?: string
+  iceRttMs?: number
   fps: number
   bitrateMbps: number
   rttMs: number
@@ -195,6 +198,9 @@ export interface RemoteSessionConfig {
   nativeCodec?: 'h264' | 'hevc'
   sharpnessLevel?: number
   nativeDirectMedia?: boolean
+  touchInputMode?: TouchInputMode
+  touchPointerSpeed?: number
+  autoRotateMobileDisplay?: boolean
 }
 
 export interface RemoteCursorShape {
@@ -204,6 +210,7 @@ export interface RemoteCursorShape {
   width: number
   height: number
   pngBase64: string
+  visible?: boolean
 }
 
 export interface IncomingSessionRequest {

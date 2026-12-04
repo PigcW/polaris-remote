@@ -72,6 +72,8 @@ export const WS_TYPES = {
   SESSION_ACCEPT: 'session:accept',
   SESSION_REJECT: 'session:reject',
   SESSION_CLOSE: 'session:close',
+  SESSION_PEER_RECONNECTING: 'session:peer_reconnecting',
+  SESSION_RESUME: 'session:resume',
   SESSION_KICKED: 'session:kicked',
   SESSION_ERROR: 'session:error',
   SESSION_TAKEOVER: 'session:takeover',
@@ -166,7 +168,7 @@ export function buildLocalAbilityMap({
   hasTmux = false,
 } = {}) {
   return {
-    version: '1.0.3',
+    version: '1.0.4',
     platform,
     runtime: isElectron ? 'electron' : 'web',
     channels: Object.values(DATA_CHANNELS),

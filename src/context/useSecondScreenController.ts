@@ -737,6 +737,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
           fps: codec === 'jpeg' ? Math.min(60, fps) : fps,
           bitrate: 12_000_000,
           codec,
+          showsCursor: true,
           captureAudio: false,
           quality: 0.68,
           directWsUrl,

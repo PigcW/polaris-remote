@@ -858,11 +858,14 @@ class HostAgent {
   }
 
   getMediaEnginePath() {
+    if (process.platform === 'win32') {
+      return path.join(this.appRoot, 'native', 'bin', 'easyremote-win-engine.exe')
+    }
     return path.join(this.appRoot, 'native', 'bin', 'easyremote-media-engine')
   }
 
   captureScreenshotNative({ displayId = 0, maxEdge = 720, quality = 68 } = {}) {
-    if (process.platform !== 'darwin') {
+    if (process.platform !== 'darwin' && process.platform !== 'win32') {
       return Promise.resolve({ ok: false, error: 'unsupported_platform' })
     }
     const bin = this.getMediaEnginePath()
@@ -922,13 +925,14 @@ class HostAgent {
     hdr = false,
     captureAudio = true,
     audioOnly = false,
+    showsCursor = false,
     quality = 0.72,
     directWsUrl = '',
     directToken = '',
     directMediaWsUrl = '',
   } = {}) {
-    if (process.platform !== 'darwin') {
-      return { ok: false, error: 'native_media_engine_macos_only' }
+    if (process.platform !== 'darwin' && process.platform !== 'win32') {
+      return { ok: false, error: 'native_media_engine_unsupported_platform' }
     }
     const bin = this.getMediaEnginePath()
     if (!fs.existsSync(bin)) {
@@ -947,11 +951,14 @@ class HostAgent {
       '--hdr', hdr ? '1' : '0',
       '--audio', captureAudio ? '1' : '0',
       '--audio-only', audioOnly ? '1' : '0',
+      '--shows-cursor', showsCursor ? '1' : '0',
       '--quality', String(quality),
     ]
 
     const proc = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'] })
-    let buf = Buffer.alloc(0)
+    const magic = Buffer.from([0x45, 0x52])
+    let pending = Buffer.alloc(0)
+    let scratch = Buffer.alloc(0)
     const entry = {
       proc,
       streamId,
@@ -964,9 +971,19 @@ class HostAgent {
       directToken: String(directToken || ''),
       directMediaWs: null,
       needKeyframeAfterDrop: false,
+      keyframeRequestedAfterDrop: false,
       framesSent: 0,
     }
     this.mediaStreams.set(streamId, entry)
+
+    const requestKeyframeAfterDrain = () => {
+      if (entry.needKeyframeAfterDrop && !entry.keyframeRequestedAfterDrop &&
+          entry.directMediaWs?.bufferedAmount < 32 * 1024 &&
+          this.mediaStreams.get(streamId) === entry) {
+        entry.keyframeRequestedAfterDrop = true
+        this.requestNativeKeyframe(streamId)
+      }
+    }
 
     if (directMediaWsUrl) {
       try {
@@ -975,6 +992,7 @@ class HostAgent {
         entry.directMediaWs = mws
         mws.on('open', () => {
           mws._socket?.setNoDelay?.(true)
+          mws._socket?.on('drain', requestKeyframeAfterDrain)
           this.requestNativeKeyframe(streamId)
         })
         mws.on('error', (err) => {
@@ -983,6 +1001,7 @@ class HostAgent {
         mws.on('close', () => {
           if (entry.directMediaWs === mws) {
             entry.directMediaWs = null
+            if (this.mediaStreams.get(streamId) === entry) this.requestNativeKeyframe(streamId)
           }
         })
       } catch (err) {
@@ -1065,12 +1084,22 @@ class HostAgent {
     })
 
     proc.stdout.on('data', (chunk) => {
-      buf = Buffer.concat([buf, chunk])
+      if (this.mediaStreams.get(streamId) !== entry) return
+      let buf = chunk
+      if (pending.length) {
+        const size = pending.length + chunk.length
+        if (size > scratch.length) scratch = Buffer.allocUnsafe(Math.max(size, 2 * scratch.length))
+        if (pending.buffer !== scratch.buffer || pending.byteOffset !== scratch.byteOffset) {
+          pending.copy(scratch)
+        }
+        chunk.copy(scratch, pending.length)
+        buf = scratch.subarray(0, size)
+      }
       while (buf.length >= 12) {
         if (buf[0] !== 0x45 || buf[1] !== 0x52) {
-          const nextMagic = buf.indexOf(Buffer.from([0x45, 0x52]), 1)
+          const nextMagic = buf.indexOf(magic, 1)
           if (nextMagic === -1) {
-            buf = Buffer.alloc(0)
+            buf = buf.subarray(buf.length - Number(buf[buf.length - 1] === magic[0]))
             break
           }
           buf = buf.subarray(nextMagic)
@@ -1098,18 +1127,19 @@ class HostAgent {
         } else if (entry.directMediaWs && entry.directMediaWs.readyState === WebSocket.OPEN) {
           // Direct /api/v1/tunnel-ws binary media tunnel: zero Base64, keyframe-preserving backpressure
           const bufAmt = entry.directMediaWs.bufferedAmount
-          if (bufAmt > 2 * 1024 * 1024 && packetType === 2) {
+          requestKeyframeAfterDrain()
+          if (packetType === 2 && (bufAmt > 128 * 1024 || entry.needKeyframeAfterDrop)) {
             entry.needKeyframeAfterDrop = true
           } else {
-            if (bufAmt < 512 * 1024 && entry.needKeyframeAfterDrop) {
+            if (packetType === 1) {
               entry.needKeyframeAfterDrop = false
-              this.requestNativeKeyframe(streamId)
+              entry.keyframeRequestedAfterDrop = false
             }
             const hdr = Buffer.allocUnsafe(6)
             hdr[0] = packetType
             hdr[1] = codecId
             hdr.writeUInt32BE(timestampMs >>> 0, 2)
-            entry.directMediaWs.send(Buffer.concat([hdr, payload]), { binary: true })
+            entry.directMediaWs.send(Buffer.concat([hdr, payload]), { binary: true }, requestKeyframeAfterDrain)
             entry.framesSent += 1
           }
         } else if (entry.directWs && entry.directWs.readyState === WebSocket.OPEN) {
@@ -1143,6 +1173,7 @@ class HostAgent {
           })
         }
       }
+      pending = buf
     })
 
     proc.on('exit', (code, signal) => {
@@ -1154,8 +1185,8 @@ class HostAgent {
         try { entry.directMediaWs.close() } catch {}
         entry.directMediaWs = null
       }
-      this.secondScreenSockets.delete(streamId)
-      this.mediaStreams.delete(streamId)
+      if (this.secondScreenSockets.get(streamId) === entry) this.secondScreenSockets.delete(streamId)
+      if (this.mediaStreams.get(streamId) === entry) this.mediaStreams.delete(streamId)
       if (!entry.stoppedByUser && !entry.emittedError) {
         this.onMediaPacket({
           streamId,
@@ -1185,11 +1216,13 @@ class HostAgent {
     return { ok: false }
   }
 
-  reconfigureNativeMediaStream(streamId, { bitrate, fps, width, height, displayId } = {}) {
+  reconfigureNativeMediaStream(streamId, { bitrate, fps, width, height, displayId, showsCursor } = {}) {
     const entry = this.mediaStreams.get(streamId)
     if (entry?.proc && !entry.proc.killed) {
       if (displayId) entry.displayId = displayId
-      entry.proc.stdin.write(JSON.stringify({ cmd: 'reconfigure', bitrate, fps, width, height }) + '\n')
+      const payload = { cmd: 'reconfigure', bitrate, fps, width, height }
+      if (typeof showsCursor === 'boolean') payload.showsCursor = showsCursor
+      entry.proc.stdin.write(JSON.stringify(payload) + '\n')
       return { ok: true }
     }
     return { ok: false, error: 'stream_not_active' }

@@ -19,6 +19,11 @@ import {
 } from 'lucide-react'
 import { useApp } from '../../context/AppContext'
 import { FileNode } from '../../types/remote'
+import {
+  advanceTransferCheckpoint,
+  createTransferCheckpoint,
+  executeChunkWithRetry,
+} from '../../../shared/resumableTransfer.mjs'
 
 function formatSize(bytes: number): string {
   if (bytes === 0) return '—'
@@ -256,17 +261,31 @@ export const FileTransferModal: React.FC = () => {
             )
             if (!initRes?.skipped) {
               let offset = Number(initRes?.offset || 0)
+              let checkpoint = createTransferCheckpoint({
+                transferId: subTxId,
+                fileName: entry.name,
+                fileSize: entry.sizeBytes,
+                chunkSize: CHUNK_SIZE,
+              })
+              let chunkIdx = Math.floor(offset / CHUNK_SIZE)
               while (true) {
                 if ((await waitIfPausedOrCancelled(taskId)) === 'cancelled') return
                 const chunk = await window.easyRemoteNative.fsRead(entry.fullPath, offset, CHUNK_SIZE)
-                await requestRemoteRpc(device.clientId, 'fs:transfer_chunk', {
-                  transferId: subTxId,
-                  offset,
-                  base64: chunk.base64,
-                })
+                await executeChunkWithRetry(
+                  () =>
+                    requestRemoteRpc(device.clientId!, 'fs:transfer_chunk', {
+                      transferId: subTxId,
+                      offset,
+                      base64: chunk.base64,
+                    }),
+                  { isAborted: () => getTransferStatus(taskId) === 'cancelled' }
+                )
+                const prevAcked = checkpoint.bytesAcked
                 const adv = Math.min(CHUNK_SIZE, Math.max(0, chunk.sizeBytes - offset))
+                checkpoint = advanceTransferCheckpoint(checkpoint, chunkIdx++, adv)
+                const delta = Math.max(adv, checkpoint.bytesAcked - prevAcked)
                 offset += adv
-                uploadedTotal += adv
+                uploadedTotal += delta
                 const elapsedSec = Math.max(0.05, (Date.now() - startedAt) / 1000)
                 const speed = Number((uploadedTotal / 1048576 / elapsedSec).toFixed(1))
                 const pct = totalBytes > 0 ? Math.min(99, Math.round((uploadedTotal / totalBytes) * 100)) : 99
@@ -299,18 +318,31 @@ export const FileTransferModal: React.FC = () => {
         )
         if (!initRes?.skipped) {
           let offset = Number(initRes?.offset || 0)
+          let checkpoint = createTransferCheckpoint({
+            transferId: taskId,
+            fileName: file.name,
+            fileSize: totalBytes,
+            chunkSize: CHUNK_SIZE,
+          })
+          let chunkIdx = Math.floor(offset / CHUNK_SIZE)
           const startedAt = Date.now()
           while (true) {
             if ((await waitIfPausedOrCancelled(taskId)) === 'cancelled') return
             const chunk = await window.easyRemoteNative.fsRead(file.id, offset, CHUNK_SIZE)
-            await requestRemoteRpc(device.clientId, 'fs:transfer_chunk', {
-              transferId: taskId,
-              offset,
-              base64: chunk.base64,
-            })
-            offset += Math.min(CHUNK_SIZE, Math.max(0, chunk.sizeBytes - offset))
+            await executeChunkWithRetry(
+              () =>
+                requestRemoteRpc(device.clientId!, 'fs:transfer_chunk', {
+                  transferId: taskId,
+                  offset,
+                  base64: chunk.base64,
+                }),
+              { isAborted: () => getTransferStatus(taskId) === 'cancelled' }
+            )
+            const adv = Math.min(CHUNK_SIZE, Math.max(0, chunk.sizeBytes - offset))
+            checkpoint = advanceTransferCheckpoint(checkpoint, chunkIdx++, adv)
+            offset += adv
             const elapsedSec = Math.max(0.05, (Date.now() - startedAt) / 1000)
-            const speed = Number((offset / 1048576 / elapsedSec).toFixed(1))
+            const speed = Number((checkpoint.bytesAcked / 1048576 / elapsedSec).toFixed(1))
             const pct = chunk.sizeBytes > 0 ? Math.min(99, Math.round((offset / chunk.sizeBytes) * 100)) : 99
             updateTransferTask(taskId, { progress: pct, speedMBps: speed })
             if (chunk.eof || offset >= chunk.sizeBytes) break
@@ -372,26 +404,40 @@ export const FileTransferModal: React.FC = () => {
             })
             if (!initRes?.skipped) {
               let offset = Number(initRes?.offset || 0)
+              let checkpoint = createTransferCheckpoint({
+                transferId: subTxId,
+                fileName: entry.name,
+                fileSize: entry.sizeBytes,
+                chunkSize: CHUNK_SIZE,
+              })
+              let chunkIdx = Math.floor(offset / CHUNK_SIZE)
               while (true) {
                 if ((await waitIfPausedOrCancelled(taskId)) === 'cancelled') return
-                const chunk = await requestRemoteRpc<{
-                  name: string
-                  sizeBytes: number
-                  eof: boolean
-                  base64: string
-                }>(device.clientId, 'fs:read_file', {
-                  path: entry.fullPath,
-                  offset,
-                  length: CHUNK_SIZE,
-                })
+                const chunk = await executeChunkWithRetry(
+                  () =>
+                    requestRemoteRpc<{
+                      name: string
+                      sizeBytes: number
+                      eof: boolean
+                      base64: string
+                    }>(device.clientId!, 'fs:read_file', {
+                      path: entry.fullPath,
+                      offset,
+                      length: CHUNK_SIZE,
+                    }),
+                  { isAborted: () => getTransferStatus(taskId) === 'cancelled' }
+                )
                 await window.easyRemoteNative.fsTransferChunk({
                   transferId: subTxId,
                   offset,
                   base64: chunk.base64,
                 })
+                const prevAcked = checkpoint.bytesAcked
                 const adv = Math.min(CHUNK_SIZE, Math.max(0, chunk.sizeBytes - offset))
+                checkpoint = advanceTransferCheckpoint(checkpoint, chunkIdx++, adv)
+                const delta = Math.max(adv, checkpoint.bytesAcked - prevAcked)
                 offset += adv
-                downloadedTotal += adv
+                downloadedTotal += delta
                 const elapsedSec = Math.max(0.05, (Date.now() - startedAt) / 1000)
                 const speed = Number((downloadedTotal / 1048576 / elapsedSec).toFixed(1))
                 const pct = totalBytes > 0 ? Math.min(99, Math.round((downloadedTotal / totalBytes) * 100)) : 99
@@ -421,27 +467,40 @@ export const FileTransferModal: React.FC = () => {
           })
           if (!initRes?.skipped) {
             let offset = Number(initRes?.offset || 0)
+            let checkpoint = createTransferCheckpoint({
+              transferId: taskId,
+              fileName: file.name,
+              fileSize: totalBytes,
+              chunkSize: CHUNK_SIZE,
+            })
+            let chunkIdx = Math.floor(offset / CHUNK_SIZE)
             const startedAt = Date.now()
             while (true) {
               if ((await waitIfPausedOrCancelled(taskId)) === 'cancelled') return
-              const chunk = await requestRemoteRpc<{
-                name: string
-                sizeBytes: number
-                eof: boolean
-                base64: string
-              }>(device.clientId, 'fs:read_file', {
-                path: file.id,
-                offset,
-                length: CHUNK_SIZE,
-              })
+              const chunk = await executeChunkWithRetry(
+                () =>
+                  requestRemoteRpc<{
+                    name: string
+                    sizeBytes: number
+                    eof: boolean
+                    base64: string
+                  }>(device.clientId!, 'fs:read_file', {
+                    path: file.id,
+                    offset,
+                    length: CHUNK_SIZE,
+                  }),
+                { isAborted: () => getTransferStatus(taskId) === 'cancelled' }
+              )
               await window.easyRemoteNative.fsTransferChunk({
                 transferId: taskId,
                 offset,
                 base64: chunk.base64,
               })
-              offset += Math.min(CHUNK_SIZE, Math.max(0, chunk.sizeBytes - offset))
+              const adv = Math.min(CHUNK_SIZE, Math.max(0, chunk.sizeBytes - offset))
+              checkpoint = advanceTransferCheckpoint(checkpoint, chunkIdx++, adv)
+              offset += adv
               const elapsedSec = Math.max(0.05, (Date.now() - startedAt) / 1000)
-              const speed = Number((offset / 1048576 / elapsedSec).toFixed(1))
+              const speed = Number((checkpoint.bytesAcked / 1048576 / elapsedSec).toFixed(1))
               const pct = chunk.sizeBytes > 0 ? Math.min(99, Math.round((offset / chunk.sizeBytes) * 100)) : 99
               updateTransferTask(taskId, { progress: pct, speedMBps: speed })
               if (chunk.eof || offset >= chunk.sizeBytes) break
@@ -455,23 +514,36 @@ export const FileTransferModal: React.FC = () => {
           // Browser chunked download trigger
           const parts: Uint8Array[] = []
           let offset = 0
+          let checkpoint = createTransferCheckpoint({
+            transferId: taskId,
+            fileName: file.name,
+            fileSize: totalBytes,
+            chunkSize: CHUNK_SIZE,
+          })
+          let chunkIdx = 0
           const startedAt = Date.now()
           while (true) {
             if ((await waitIfPausedOrCancelled(taskId)) === 'cancelled') return
-            const chunk = await requestRemoteRpc<{
-              name: string
-              sizeBytes: number
-              eof: boolean
-              base64: string
-            }>(device.clientId, 'fs:read_file', {
-              path: file.id,
-              offset,
-              length: CHUNK_SIZE,
-            })
+            const chunk = await executeChunkWithRetry(
+              () =>
+                requestRemoteRpc<{
+                  name: string
+                  sizeBytes: number
+                  eof: boolean
+                  base64: string
+                }>(device.clientId!, 'fs:read_file', {
+                  path: file.id,
+                  offset,
+                  length: CHUNK_SIZE,
+                }),
+              { isAborted: () => getTransferStatus(taskId) === 'cancelled' }
+            )
             if (chunk.base64) parts.push(base64ToUint8(chunk.base64))
-            offset += Math.min(CHUNK_SIZE, Math.max(0, chunk.sizeBytes - offset))
+            const adv = Math.min(CHUNK_SIZE, Math.max(0, chunk.sizeBytes - offset))
+            checkpoint = advanceTransferCheckpoint(checkpoint, chunkIdx++, adv)
+            offset += adv
             const elapsedSec = Math.max(0.05, (Date.now() - startedAt) / 1000)
-            const speed = Number((offset / 1048576 / elapsedSec).toFixed(1))
+            const speed = Number((checkpoint.bytesAcked / 1048576 / elapsedSec).toFixed(1))
             const pct = chunk.sizeBytes > 0 ? Math.min(99, Math.round((offset / chunk.sizeBytes) * 100)) : 99
             updateTransferTask(taskId, { progress: pct, speedMBps: speed })
             if (chunk.eof || offset >= chunk.sizeBytes) break

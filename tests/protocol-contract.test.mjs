@@ -7,7 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createRequire } from 'node:module'
 import { execFileSync, spawn } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import WebSocket from '../node_modules/ws/index.js'
 import { createPlatformProvider } from '../runtime/native/platformProvider.mjs'
 import { FrameWindow } from '../runtime/subsystems/chromeController.mjs'
@@ -35,7 +35,43 @@ import {
   canTransitionTransferStatus,
 } from '../shared/stateMachines.mjs'
 import { RoomManager } from '../server/roomManager.mjs'
-import { DEFAULT_PUBLIC_STUN_POOL } from '../runtime/subsystems/nodeProber.mjs'
+import { DEFAULT_PUBLIC_STUN_POOL, probeRelayCluster } from '../runtime/subsystems/nodeProber.mjs'
+import { createRelayPoolService } from '../server/modules/relayPoolService.mjs'
+import {
+  DAEMON_LABEL,
+  DAEMON_PLIST_PATH,
+  buildLaunchDaemonPlist,
+  computeLockscreenContinuityAction,
+  parseLaunchctlStatus,
+} from '../shared/unattendedDaemon.mjs'
+import {
+  FEC_HEADER_BYTES,
+  FEC_MAGIC_0,
+  FEC_MAGIC_1,
+  computeFecParityCount,
+  decodeFecBlock,
+  encodeFecParityShards,
+  unpackFecPacket,
+} from '../shared/fecCodec.mjs'
+import {
+  RelayHealthTracker,
+  scoreRelayNode,
+  selectOptimalRelays,
+} from '../shared/relayScheduler.mjs'
+import {
+  computeMobileControllerDisplaySpec,
+  isMobileViewport,
+  pickClosestDisplayMode,
+} from '../shared/mobileResolution.mjs'
+import { ControllerSessionPool } from '../shared/sessionPool.mjs'
+import {
+  advanceTransferCheckpoint,
+  computeChunkRetryDelayMs,
+  computeTransferChunkRange,
+  createTransferCheckpoint,
+  executeChunkWithRetry,
+  shouldRetryChunk,
+} from '../shared/resumableTransfer.mjs'
 
 const require = createRequire(import.meta.url)
 const { IPC_CHANNELS, IPC_EVENTS } = require('../shared/ipcChannels.cjs')
@@ -535,6 +571,36 @@ function testStateMachines() {
   assert.equal(displacedRoom?.closeReason, 'takeover')
   assert.equal(rm.acceptRoom('room_2'), null, 'displaced room cannot be accepted later')
   assert.equal(r3.state, ROOM_STATES.PENDING)
+
+  // Deferred atomic takeover (requireCode / manual confirmation must not kick active controller until accepted)
+  rm.acceptRoom('room_3')
+  const { room: rPendingReject, displacedRoom: d1 } = rm.createRoom({
+    sessionId: 'room_pending_reject',
+    controllerClientId: 'ctrl_c',
+    controlledClientId: 'host_2',
+    deferTakeover: true,
+  })
+  assert.equal(d1, null)
+  assert.equal(rm.getActiveRoomForControlled('host_2')?.sessionId, 'room_3')
+  assert.equal(rm.closeRoom(rPendingReject.sessionId, 'rejected')?.closeReason, 'rejected')
+  assert.equal(rm.getActiveRoomForControlled('host_2')?.sessionId, 'room_3', 'rejected takeover keeps existing room active')
+
+  const { room: rPendingAccept } = rm.createRoom({
+    sessionId: 'room_pending_accept',
+    controllerClientId: 'ctrl_c',
+    controlledClientId: 'host_2',
+    deferTakeover: true,
+  })
+  const acceptedTakeover = rm.acceptRoom(rPendingAccept.sessionId)
+  assert.equal(acceptedTakeover?.state, ROOM_STATES.ACTIVE)
+  assert.equal(acceptedTakeover?.displacedRoom?.sessionId, 'room_3')
+  assert.equal(acceptedTakeover?.displacedRoom?.closeReason, 'takeover')
+  assert.equal(rm.isRoomDisplaced('room_3'), true)
+  assert.equal(rm.getActiveRoomForControlled('host_2')?.sessionId, 'room_pending_accept')
+  assert.equal(rm.getOpenRoomsForPeer('ctrl_c').some((r) => r.sessionId === 'room_pending_accept'), true)
+  assert.equal(rm.findResumableRoom('room_pending_accept', 'ctrl_c')?.sessionId, 'room_pending_accept')
+  assert.equal(rm.findResumableRoom('room_pending_accept', 'intruder'), null)
+  assert.equal(rm.findResumableRoom('room_3', 'ctrl_b'), null)
 
   // 3. TransferTask FSM (verifies done -> cancelled bug fix)
   assert.equal(canTransitionTransferStatus('running', 'paused'), true)
@@ -1051,7 +1117,7 @@ async function testTrue4kMediaPipelineContracts() {
   assert.match(rtcSrc, /50000/)
 
   const swiftSrc = fs.readFileSync(path.join(ROOT, 'native', 'macos', 'EasyRemoteMediaEngine.swift'), 'utf8')
-  assert.match(swiftSrc, /kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality.*kCFBooleanFalse/)
+  assert.match(swiftSrc, /kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality.*kCFBooleanTrue/)
   assert.match(swiftSrc, /captureResolution\s*=\s*\.best/)
   assert.match(swiftSrc, /videoStillRefineItem/)
 
@@ -1093,33 +1159,18 @@ async function testTrue4kMediaPipelineContracts() {
   const packetType = 1
   const codecId = 2
   const timestampMs = 123456789
-  const maxChunk = 60 * 1024
-  const fragCount = Math.ceil(payload.length / maxChunk)
-  const frags = []
-  for (let idx = 0; idx < fragCount; idx += 1) {
-    const slice = payload.subarray(idx * maxChunk, Math.min(payload.length, (idx + 1) * maxChunk))
-    const frag = Buffer.allocUnsafe(12 + slice.length)
-    frag[0] = 0xe5
-    frag[1] = 0x52
-    frag[2] = packetType
-    frag[3] = codecId
-    frag.writeUInt32BE(timestampMs >>> 0, 4)
-    frag.writeUInt16BE(seq & 0xffff, 8)
-    frag[10] = idx
-    frag[11] = fragCount
-    slice.copy(frag, 12)
-    frags.push(frag)
-  }
+  const { splitWebRtcBinaryFragments, WebRtcBinaryMediaReassembler } = await loadNativeMediaTransport()
+  const frags = splitWebRtcBinaryFragments(packetType, codecId, timestampMs, payload, seq)
   // Reassemble in reverse order to prove out-of-order resilience
-  const chunks = new Array(fragCount)
+  const reader = new WebRtcBinaryMediaReassembler()
+  let assembled
   for (const frag of frags.reverse()) {
     assert.equal(frag[0], 0xe5)
     assert.equal(frag[1], 0x52)
-    const idx = frag[10]
-    chunks[idx] = frag.subarray(12)
+    assembled = reader.push(frag)
   }
-  const reassembled = Buffer.concat(chunks)
-  assert.equal(Buffer.compare(reassembled, payload), 0, '400KB 12-byte binary fragmentation must reassemble bit-for-bit')
+  assert.equal(assembled.timestampMs, timestampMs)
+  assert.equal(Buffer.compare(assembled.bytes, payload), 0, '400KB 12-byte binary fragmentation must reassemble bit-for-bit')
 
   // 6-byte tunnel-ws header check
   const tunnelHdr = Buffer.allocUnsafe(6)
@@ -1133,6 +1184,44 @@ async function testTrue4kMediaPipelineContracts() {
   assert.equal(Buffer.compare(packed.subarray(6), payload), 0)
 
   console.log('[PASS] 8. True 4K pipeline contracts (VideoToolbox --probe, Retina 4K capture, HEVC priority, WebGL2 CAS, binary 400KB framing)')
+}
+
+async function loadNativeMediaTransport() {
+  const ts = require('typescript')
+  const source = fs.readFileSync(path.join(ROOT, 'src/services/nativeMediaTransport.ts'), 'utf8')
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+  })
+  const fecUrl = pathToFileURL(path.join(ROOT, 'shared/fecCodec.mjs')).href
+  const resolvedText = outputText.replace(/['"]\.\.\/\.\.\/shared\/fecCodec\.mjs['"]/g, JSON.stringify(fecUrl))
+  return import(`data:text/javascript;base64,${Buffer.from(resolvedText).toString('base64')}`)
+}
+
+async function testUnreliableNativeVideo() {
+  const { splitWebRtcBinaryFragments, WebRtcBinaryMediaReassembler } = await loadNativeMediaTransport()
+  let requests = 0
+  const reader = new WebRtcBinaryMediaReassembler({ onVideoLoss: () => requests++ })
+  const frame = (type, seq, size = 1) => splitWebRtcBinaryFragments(type, 1, seq, Buffer.alloc(size), seq)
+  assert.ok(reader.push(frame(1, 65534)[0]))
+  const partial = frame(2, 65535, 65536)
+  assert.equal(reader.push(partial[1]), null)
+  assert.equal(reader.push(partial[1]), null) // duplicate
+  assert.equal(reader.push(frame(2, 0)[0]), null) // new sequence across wrap, missing reference
+  assert.equal(requests, 1)
+  assert.equal(reader.push(partial[0]), null) // late fragment cannot resurrect the delta
+  assert.ok(reader.push(frame(1, 1)[0]))
+  assert.ok(reader.push(frame(2, 2)[0]))
+  assert.equal(reader.push(frame(2, 4)[0]), null) // whole frame lost
+  assert.equal(requests, 2)
+  const recovery = frame(1, 5, 65536)
+  assert.equal(reader.push(recovery[1]), null)
+  await sleep(150)
+  assert.equal(requests, 3) // expiry also fires on a static desktop
+  assert.equal(reader.push(recovery[0]), null)
+  assert.ok(reader.push(frame(1, 6)[0]))
+  assert.equal(reader.push(frame(1, 6)[0]), null)
+  reader.clear()
+  assert.ok(reader.push(frame(1, 0)[0]))
 }
 
 async function testSprint25StabilityAndWeakNet() {
@@ -1208,9 +1297,23 @@ async function testSprint25StabilityAndWeakNet() {
   assert.match(rtcSrc, /prefetchIceCredentials\s*\(/)
   assert.match(rtcSrc, /image\/webp/)
 
+  assert.match(rtcSrc, /createDataChannel\(MEDIA_VIDEO_CHANNEL, \{ ordered: false, maxRetransmits: 0 \}\)/)
+  assert.match(rtcSrc, /createDataChannel\(STREAMER_CHANNELS\.CONTROL, \{ ordered: true \}\)/)
+  assert.match(rtcSrc, /isVideo && media\?\.readyState === 'open'\s*\? media/)
+  assert.match(rtcSrc, /baseBackpressureBytes\s*=\s*256\s*\*\s*1024/)
+  assert.match(rtcSrc, /lastKeyframeSentAt/)
+  assert.match(rtcSrc, /videoDropWaitingKeyframe/)
+  assert.match(rtcSrc, /receiver\.playoutDelayHint = 0/)
+  assert.match(rtcSrc, /receiver\.jitterBufferTarget = 0/)
+  await testUnreliableNativeVideo()
+
   // AppContext parallel warmup + tray sync + Soft-BWE wiring
   const appCtxSrc = fs.readFileSync(path.join(ROOT, 'src', 'context', 'AppContext.tsx'), 'utf8')
-  assert.match(appCtxSrc, /rtc\.preacquireDisplayStream\(\)/)
+  assert.match(appCtxSrc, /if \(!highSpeedTransit && activeRtc\?\.getTransportPath\(\) !== 'relay-tcp'\) return null[\s\S]*?transport\.connect\(/)
+  assert.match(appCtxSrc, /openDirectMediaTransport\(msg\.sessionId, sessNow\.highSpeedTransit\)/)
+  assert.match(appCtxSrc, /hostRtc\.sendBinaryMediaFrame\(/)
+  assert.match(appCtxSrc, /hostRtcRef\.current\?\.preacquireDisplayStream\(\)/)
+  assert.match(appCtxSrc, /deliverNativePacket\(pkt, 'rtc', sessionId\)/)
   assert.match(appCtxSrc, /setSoftBweConfig/)
   assert.match(appCtxSrc, /updateTrayStatus/)
 
@@ -1237,8 +1340,21 @@ async function testSprint25StabilityAndWeakNet() {
   assert.match(overlaySrc, /er-no-drag fixed z-40/)
   assert.match(fcbSrc, /er-no-drag pointer-events-auto fixed left-1\/2 z-50/)
   assert.match(fcbSrc, /e\.stopPropagation\(\)/)
+  assert.match(fcbSrc, /data-toolbar-layout="compact"/)
+  assert.match(fcbSrc, /openPopover === 'tools'/)
+  assert.match(fcbSrc, /displayTab/)
+  assert.match(vpSrc, /now - lastMoveTsRef\.current >= 3\)/)
   assert.match(vpSrc, /relResidualRef/)
   assert.match(vpSrc, /updateSession\(\{\s*gameMouseMode:\s*false\s*\}\)/)
+  assert.match(vpSrc, /data-virtual-mouse-pad="true"/)
+  assert.match(vpSrc, /virtualBtnTouchIdsRef/)
+  assert.match(vpSrc, /pressVirtualMouseButton/)
+  assert.match(vpSrc, /releaseVirtualMouseButton/)
+  assert.match(vpSrc, /showVirtualMouseButtons/)
+  assert.match(vpSrc, /触控模式/)
+  assert.match(vpSrc, /虚拟鼠标/)
+  assert.match(fcbSrc, /触控模式/)
+  assert.match(fcbSrc, /虚拟鼠标模式/)
   assert.match(addonSrc, /releaseAllMouseButtonsNative/)
   assert.match(addonSrc, /bounds\.size\.width\s*-\s*1\.0/)
 
@@ -1248,6 +1364,8 @@ async function testSprint25StabilityAndWeakNet() {
   assert.match(mainSrc, /setBackgroundThrottling/)
   assert.match(mainSrc, /APP_POWER_STATE/)
   const hostAgentSrc = fs.readFileSync(path.join(ROOT, 'electron', 'hostAgent.cjs'), 'utf8')
+  assert.match(hostAgentSrc, /packetType === 2 && \(bufAmt > 128 \* 1024/)
+  assert.match(hostAgentSrc, /bufferedAmount < 32 \* 1024/)
   assert.match(hostAgentSrc, /ensureCoreSubsystems/)
   assert.match(hostAgentSrc, /captureScreenshotNative/)
   assert.match(rtcSrc, /replaceTrack\(null\)/)
@@ -1257,8 +1375,386 @@ async function testSprint25StabilityAndWeakNet() {
   assert.match(swiftEngineSrc, /case "--screenshot":/)
   assert.match(swiftEngineSrc, /screensDidSleepNotification/)
   assert.match(swiftEngineSrc, /isFloatAudioSilent/)
+  assert.match(swiftEngineSrc, /var showsCursor:\s*Bool\s*=\s*false/)
+  assert.match(swiftEngineSrc, /case "--shows-cursor":/)
+  assert.match(swiftEngineSrc, /cfg\.showsCursor\s*=\s*opts\.showsCursor/)
+  assert.match(hostAgentSrc, /'--shows-cursor'/)
+  assert.match(appCtxSrc, /function shouldCaptureHostCursor/)
+  assert.match(appCtxSrc, /SimpleAction\.setHostCursorCapture/)
+  assert.match(appCtxSrc, /cursorPollTimerRef\.current = window\.setInterval[\s\S]*?\}, 60\)/)
+  assert.match(rtcSrc, /cursor:\s*'never'/)
+  const ssCtrlSrc = fs.readFileSync(path.join(ROOT, 'src', 'context', 'useSecondScreenController.ts'), 'utf8')
+  assert.match(ssCtrlSrc, /showsCursor:\s*true/)
 
-  console.log('[PASS] 9. Sprint 2.5 contracts (ICE restart, pong timeout, MOUSE_MOVE_CHANNEL, AIMD Soft-BWE, ICE prefetch, WebP relay, Tray watchdog, toolbar mouse parity & UU perf optimization)')
+  // UU-parity mobile resolution negotiation, adaptive viewport & touch gesture contracts
+  assert.equal(isMobileViewport(390, 844), true)
+  assert.equal(isMobileViewport(1440, 900), false)
+  const portraitSpec = computeMobileControllerDisplaySpec({
+    cssWidth: 390,
+    cssHeight: 844,
+    dpr: 3,
+    coarsePointer: true,
+  })
+  assert.equal(portraitSpec.isMobile, true)
+  assert.equal(portraitSpec.orientation, 'portrait')
+  assert.equal(portraitSpec.logicalWidth, 540)
+  assert.equal(portraitSpec.logicalHeight % 2, 0)
+  assert.ok(Math.abs(portraitSpec.logicalHeight / portraitSpec.logicalWidth - 844 / 390) < 0.02)
+
+  const landscapeSpec = computeMobileControllerDisplaySpec({
+    cssWidth: 844,
+    cssHeight: 390,
+    dpr: 3,
+    coarsePointer: true,
+  })
+  assert.equal(landscapeSpec.isMobile, true)
+  assert.equal(landscapeSpec.orientation, 'landscape')
+  assert.equal(landscapeSpec.logicalHeight, 540)
+  assert.equal(landscapeSpec.logicalWidth % 2, 0)
+  assert.ok(Math.abs(landscapeSpec.logicalWidth / landscapeSpec.logicalHeight - 844 / 390) < 0.02)
+
+  const best16by9 = pickClosestDisplayMode(
+    [
+      { width: 1280, height: 1024, hz: 60 },
+      { width: 2560, height: 1440, hz: 60 },
+    ],
+    960,
+    540
+  )
+  assert.deepEqual({ width: best16by9?.width, height: best16by9?.height }, { width: 2560, height: 1440 })
+
+  assert.match(appCtxSrc, /windowMode:\s*'adaptive'/)
+  assert.doesNotMatch(appCtxSrc, /windowMode:\s*'fill'/)
+  const indexHtmlSrc = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8')
+  assert.match(indexHtmlSrc, /viewport-fit=cover/)
+  assert.match(vpSrc, /touch-none/)
+  assert.match(vpSrc, /onTouchStart/)
+  assert.match(vpSrc, /onTouchMove/)
+  assert.match(vpSrc, /onTouchEnd/)
+
+  // Disconnect teardown, atomic takeover, privacy hardening & mobile virtual mouse contracts
+  const serverIndexSrc = fs.readFileSync(path.join(ROOT, 'server', 'index.mjs'), 'utf8')
+  assert.match(serverIndexSrc, /reason:\s*'peer_disconnect'/)
+  assert.match(serverIndexSrc, /isRoomDisplaced/)
+  assert.match(rtcSrc, /onHostPeerDisconnected/)
+  assert.match(rtcSrc, /markKickedOut/)
+  assert.match(rtcSrc, /hostDisconnectTimer/)
+  assert.match(appCtxSrc, /teardownHostSession/)
+  assert.match(appCtxSrc, /activeHostSessionIdRef/)
+  assert.match(appCtxSrc, /SimpleAction\.setAutoLock/)
+  assert.match(appCtxSrc, /privacy:dismissed/)
+  assert.match(appCtxSrc, /release_all_mouse/)
+  assert.match(swiftEngineSrc, /PolarisPrivacyCurtain/)
+  assert.match(mainSrc, /PolarisPrivacyCurtain/)
+  assert.match(mainSrc, /privacyLevelGuardTimer/)
+  assert.match(mainSrc, /display-metrics-changed/)
+  assert.match(vpSrc, /touchInputMode/)
+  assert.match(vpSrc, /virtualCursorPosRef/)
+  assert.match(vpSrc, /dragLockActive/)
+  assert.match(vpSrc, /虚拟鼠标/)
+  assert.match(fcbSrc, /touchInputMode/)
+  assert.match(fcbSrc, /touchPointerSpeed/)
+
+  // Phase 1 Surpass-UU contracts: 12s seamless reconnect, dual-RTC, 4:1 ADPCM, cursor visibility, mobile WebCodecs/Pro UX & takeover confirm
+  assert.match(serverIndexSrc, /SESSION_PEER_RECONNECTING/)
+  assert.match(serverIndexSrc, /SESSION_RESUME/)
+  assert.match(serverIndexSrc, /peerReconnectGraceTimers/)
+  assert.match(serverIndexSrc, /timer\.unref\?\.\(\)/)
+  assert.match(swiftEngineSrc, /encodeStereoImaAdpcm/)
+  assert.match(swiftEngineSrc, /codecId:\s*7/)
+  const decoderSrc = fs.readFileSync(path.join(ROOT, 'src', 'services', 'nativeMediaDecoder.ts'), 'utf8')
+  assert.match(decoderSrc, /detectPreferredNativeCodec/)
+  assert.match(decoderSrc, /feedImaAdpcmBytes/)
+  assert.match(decoderSrc, /unlock\s*\(/)
+  assert.match(addonSrc, /CGCursorIsVisible/)
+  assert.match(appCtxSrc, /hostRtcRef/)
+  assert.match(appCtxSrc, /reconnectOverlay/)
+  assert.match(appCtxSrc, /detectPreferredNativeCodec/)
+  assert.match(appCtxSrc, /session:peer_reconnecting/)
+  assert.match(appCtxSrc, /session:resume/)
+  assert.match(vpSrc, /stickyMods/)
+  assert.match(vpSrc, /triggerHaptic/)
+  assert.match(vpSrc, /reconnectOverlay/)
+  assert.match(vpSrc, /orientReconfigTimerRef/)
+  const devListSrc = fs.readFileSync(path.join(ROOT, 'src', 'components', 'devices', 'DeviceListView.tsx'), 'utf8')
+  const devDetailSrc = fs.readFileSync(path.join(ROOT, 'src', 'components', 'devices', 'DeviceDetailPanel.tsx'), 'utf8')
+  assert.match(devListSrc, /仅观看模式/)
+  assert.match(devListSrc, /max-w-\[calc\(100vw-24px\)\]/)
+  assert.match(devDetailSrc, /仅观看模式/)
+  assert.match(devDetailSrc, /max-w-\[calc\(100vw-24px\)\]/)
+
+  console.log('[PASS] 9. Sprint 2.5 contracts (ICE restart, pong timeout, MOUSE_MOVE_CHANNEL, AIMD Soft-BWE, ICE prefetch, WebP relay, Tray watchdog, toolbar mouse parity, UU perf, mobile resolution & Phase 1 Surpass-UU parity)')
+}
+
+async function testPhase2MultiSessionPwaAndTransfer() {
+  // 1. ControllerSessionPool unit tests (concurrent tabs, switching, LRU eviction, close promotion)
+  const evictedIds = []
+  const pool = new ControllerSessionPool({
+    maxSessions: 2,
+    onEvict: (slot) => evictedIds.push(slot.sessionId),
+  })
+  pool.open({ sessionId: 's1', deviceId: 'd1', session: { sessionId: 's1', deviceId: 'd1', deviceName: 'Mac 1' }, runtime: { id: 1 } })
+  pool.get('s1').lastActiveAt = 100
+  pool.open({ sessionId: 's2', deviceId: 'd2', session: { sessionId: 's2', deviceId: 'd2', deviceName: 'Mac 2' }, runtime: { id: 2 } })
+  pool.get('s2').lastActiveAt = 200
+  assert.equal(pool.size, 2)
+  assert.equal(pool.getActive()?.sessionId, 's2')
+  // Touch s1 so s2 becomes LRU, then open s3 -> s2 should be evicted
+  assert.equal(pool.switchTo('s1')?.sessionId, 's1')
+  pool.get('s1').lastActiveAt = 300
+  const { evicted } = pool.open({ sessionId: 's3', deviceId: 'd3', session: { sessionId: 's3', deviceId: 'd3', deviceName: 'Mac 3' }, runtime: { id: 3 } })
+  assert.equal(evicted.length, 1)
+  assert.equal(evicted[0].sessionId, 's2')
+  assert.deepEqual(evictedIds, ['s2'])
+  assert.equal(pool.switchByDevice('d1')?.sessionId, 's1')
+  pool.updateSession('s1', { privacyMode: 'brand' })
+  assert.equal(pool.get('s1')?.session.privacyMode, 'brand')
+  const { closed, nextActive } = pool.close('s1')
+  assert.equal(closed?.sessionId, 's1')
+  assert.equal(nextActive?.sessionId, 's3')
+
+  // 2. Resumable transfer helpers & retry logic
+  const range0 = computeTransferChunkRange(1000, 400, 0)
+  const range2 = computeTransferChunkRange(1000, 400, 2)
+  assert.equal(range0.totalChunks, 3)
+  assert.deepEqual({ offset: range2.offset, length: range2.length }, { offset: 800, length: 200 })
+
+  let cp = createTransferCheckpoint({ transferId: 'tx1', fileName: 'demo.zip', fileSize: 1000, chunkSize: 400 })
+  cp = advanceTransferCheckpoint(cp, 0, 400)
+  cp = advanceTransferCheckpoint(cp, 1, 400)
+  assert.equal(cp.ackedChunkIndex, 1)
+  assert.equal(cp.bytesAcked, 800)
+
+  assert.equal(computeChunkRetryDelayMs(1, 100, 1000), 100)
+  assert.equal(computeChunkRetryDelayMs(3, 100, 1000), 400)
+  assert.equal(shouldRetryChunk(1, 'RPC timeout'), true)
+  assert.equal(shouldRetryChunk(1, 'Transfer cancelled by user'), false)
+  assert.equal(shouldRetryChunk(5, 'network reset', 4), false)
+
+  let attempts = 0
+  const retryResult = await executeChunkWithRetry(
+    async () => {
+      attempts += 1
+      if (attempts < 3) throw new Error('Transient socket reset')
+      return 'ok-chunk'
+    },
+    { maxRetries: 3, baseDelayMs: 10, maxDelayMs: 20 }
+  )
+  assert.equal(retryResult, 'ok-chunk')
+  assert.equal(attempts, 3)
+
+  // 3. Static contracts for Phase 2 PWA, Wake Lock, External Mouse, Capacitor & Multi-Tab UI
+  const manifestRaw = fs.readFileSync(path.join(ROOT, 'public', 'manifest.webmanifest'), 'utf8')
+  const manifest = JSON.parse(manifestRaw)
+  assert.equal(manifest.display, 'standalone')
+  const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8')
+  assert.match(indexHtml, /manifest\.webmanifest/)
+  assert.match(indexHtml, /apple-touch-icon/)
+
+  const appCtxSrc = fs.readFileSync(path.join(ROOT, 'src', 'context', 'AppContext.tsx'), 'utf8')
+  assert.match(appCtxSrc, /ControllerSessionPool/)
+  assert.match(appCtxSrc, /switchActiveSession/)
+  assert.match(appCtxSrc, /openSessions/)
+
+  const overlaySrc = fs.readFileSync(path.join(ROOT, 'src', 'components', 'session', 'RemoteSessionOverlay.tsx'), 'utf8')
+  assert.match(overlaySrc, /openSessions/)
+  assert.match(overlaySrc, /switchActiveSession/)
+
+  const vpSrc = fs.readFileSync(path.join(ROOT, 'src', 'components', 'session', 'LiveVideoViewport.tsx'), 'utf8')
+  assert.match(vpSrc, /wakeLock/)
+  assert.match(vpSrc, /externalMouseActive/)
+
+  const transferSrc = fs.readFileSync(path.join(ROOT, 'src', 'components', 'tools', 'FileTransferModal.tsx'), 'utf8')
+  assert.match(transferSrc, /executeChunkWithRetry/)
+  assert.match(transferSrc, /advanceTransferCheckpoint/)
+
+  assert.equal(fs.existsSync(path.join(ROOT, 'capacitor.config.ts')), true)
+  assert.equal(fs.existsSync(path.join(ROOT, 'scripts', 'build-mobile.mjs')), true)
+  assert.equal(fs.existsSync(path.join(ROOT, 'mobile', 'README.md')), true)
+
+  console.log('[PASS] 10. Phase 2 multi-session pool, PWA/WakeLock/Capacitor mobile wrapper & resumable transfer retries')
+}
+
+async function testPhase3DaemonWindowsFecAndRelayScheduler(tempHome) {
+  // 1. macOS Pre-login LaunchDaemon & Lockscreen Continuity
+  const plist = buildLaunchDaemonPlist({
+    nodeBin: '/usr/local/bin/node',
+    appRoot: '/Applications/Polaris.app/Contents/Resources/app',
+    logDir: '/var/log/polaris-remote',
+  })
+  assert.match(plist, new RegExp(DAEMON_LABEL.replace(/\./g, '\\.')))
+  assert.match(plist, /<string>LoginWindow<\/string>/)
+  assert.match(plist, /<string>Aqua<\/string>/)
+  assert.match(plist, /<key>KeepAlive<\/key>/)
+  assert.match(plist, /<key>RunAtLoad<\/key>/)
+  assert.equal(DAEMON_PLIST_PATH, '/Library/LaunchDaemons/com.polaris.remote.daemon.plist')
+
+  const printParsed = parseLaunchctlStatus('state = running\npid = 4321\nlast exit code = 0\n')
+  assert.equal(printParsed.installed, true)
+  assert.equal(printParsed.running, true)
+  assert.equal(printParsed.pid, 4321)
+  assert.equal(printParsed.lastExitCode, 0)
+
+  const listParsed = parseLaunchctlStatus(`1288\t0\t${DAEMON_LABEL}\n`)
+  assert.equal(listParsed.installed, true)
+  assert.equal(listParsed.running, true)
+  assert.equal(listParsed.pid, 1288)
+
+  const lockActive = computeLockscreenContinuityAction({
+    event: 'lock-screen',
+    hasActiveHostSession: true,
+    daemonInstalled: true,
+  })
+  assert.equal(lockActive.keepHostAlive, true)
+  assert.equal(lockActive.pauseBackgroundThrottling, true)
+  assert.equal(lockActive.requestKeyframeOnUnlock, true)
+  assert.equal(lockActive.reason, 'prelogin_daemon_continuity')
+
+  const unlockActive = computeLockscreenContinuityAction({
+    event: 'unlock-screen',
+    hasActiveHostSession: true,
+  })
+  assert.equal(unlockActive.requestKeyframeOnUnlock, true)
+
+  const mainCjs = fs.readFileSync(path.join(ROOT, 'electron', 'main.cjs'), 'utf8')
+  assert.match(mainCjs, /unattendedContinuity/)
+  assert.match(mainCjs, /requestNativeKeyframe/)
+  const regIpcCjs = fs.readFileSync(path.join(ROOT, 'electron', 'ipc', 'registerIpcHandlers.cjs'), 'utf8')
+  assert.match(regIpcCjs, /GET_DAEMON_STATUS/)
+  assert.equal(fs.existsSync(path.join(ROOT, 'scripts', 'install-macos-daemon.mjs')), true)
+
+  // 2. Windows Native DXGI + MediaFoundation + SendInput engine & fallback detection
+  const winEngineSrc = fs.readFileSync(path.join(ROOT, 'native', 'windows', 'EasyRemoteWinEngine.cpp'), 'utf8')
+  assert.match(winEngineSrc, /DuplicateOutput/)
+  assert.match(winEngineSrc, /MFStartup/)
+  assert.match(winEngineSrc, /MFVideoFormat_HEVC/)
+  const winInputSrc = fs.readFileSync(path.join(ROOT, 'native', 'windows', 'EasyRemoteWinInput.cpp'), 'utf8')
+  assert.match(winInputSrc, /SendInput/)
+  assert.match(winInputSrc, /OpenInputDesktop/)
+  assert.match(winInputSrc, /GetCursorInfo/)
+  assert.equal(fs.existsSync(path.join(ROOT, 'native', 'windows', 'CMakeLists.txt')), true)
+  assert.equal(fs.existsSync(path.join(ROOT, 'scripts', 'build-windows-native.mjs')), true)
+
+  const winProviderDefault = createPlatformProvider({ appRoot: ROOT, platform: 'win32' })
+  assert.equal(winProviderDefault.capabilities().displayServer, 'win32-dxgi-mf-sendinput')
+  assert.equal(winProviderDefault.getMediaEngineSpec(ROOT).engine, 'dxgi-mediafoundation-hw')
+
+  const mockWinRoot = path.join(tempHome, 'mock-win-app')
+  fs.mkdirSync(path.join(mockWinRoot, 'native', 'bin'), { recursive: true })
+  fs.writeFileSync(path.join(mockWinRoot, 'native', 'bin', 'easyremote-win-engine.exe'), 'PE')
+  fs.writeFileSync(path.join(mockWinRoot, 'native', 'bin', 'easyremote-win-input.exe'), 'PE')
+  const winProviderNative = createPlatformProvider({ appRoot: mockWinRoot, platform: 'win32' })
+  const winCaps = winProviderNative.capabilities()
+  assert.equal(winCaps.mediaEngine, true)
+  assert.equal(winCaps.nativeInputHelper, true)
+  assert.equal(winCaps.helperMode, 'windows-native-sendinput')
+  assert.equal(winProviderNative.getHelperLaunchSpec(mockWinRoot).mode, 'windows-native-sendinput')
+  assert.equal(winProviderNative.getMediaEngineSpec(mockWinRoot).available, true)
+
+  // 3. Striped Block FEC recovery (arbitrary uneven shard sizes + contiguous 2-shard loss recovery)
+  assert.equal(computeFecParityCount(4, 0), 0)
+  assert.equal(computeFecParityCount(4, 0.03), 1)
+  assert.ok(computeFecParityCount(4, 0.1) >= 2)
+
+  const shards = [
+    Uint8Array.from({ length: 1024 }, (_, i) => (i * 7 + 1) & 0xff),
+    Uint8Array.from({ length: 1024 }, (_, i) => (i * 13 + 3) & 0xff),
+    Uint8Array.from({ length: 1024 }, (_, i) => (i * 17 + 5) & 0xff),
+    Uint8Array.from({ length: 317 }, (_, i) => (i * 23 + 9) & 0xff),
+  ]
+  const parityBytes = encodeFecParityShards(shards, {
+    parityCount: 2,
+    seq: 88,
+    packetType: 1,
+    codecId: 2,
+    timestampMs: 123456,
+  })
+  assert.equal(parityBytes.length, 2)
+  assert.equal(parityBytes[0][0], FEC_MAGIC_0)
+  assert.equal(parityBytes[0][1], FEC_MAGIC_1)
+  assert.ok(parityBytes[0].byteLength >= FEC_HEADER_BYTES + 1024)
+
+  const unpackedParities = parityBytes.map(unpackFecPacket)
+  assert.equal(unpackedParities[0].seq, 88)
+  // Drop shard 0 (stripe 0) AND shard 1 (stripe 1) concurrently
+  const damaged = [null, null, shards[2], shards[3]]
+  const recovered = decodeFecBlock(damaged, unpackedParities)
+  assert.equal(recovered.complete, true)
+  assert.equal(recovered.recoveredCount, 2)
+  assert.deepEqual(Array.from(recovered.dataShards[0]), Array.from(shards[0]))
+  assert.deepEqual(Array.from(recovered.dataShards[1]), Array.from(shards[1]))
+
+  const transportTs = fs.readFileSync(path.join(ROOT, 'src', 'services', 'nativeMediaTransport.ts'), 'utf8')
+  assert.match(transportTs, /splitWebRtcBinaryFragmentsWithFec/)
+  assert.match(transportTs, /FEC_MAGIC_1/)
+  const webrtcTs = fs.readFileSync(path.join(ROOT, 'src', 'services', 'webrtcSession.ts'), 'utf8')
+  assert.match(webrtcTs, /setFecLossRate/)
+  assert.match(webrtcTs, /splitWebRtcBinaryFragmentsWithFec/)
+
+  // 4. Multi-Region Relay Scheduler, Anti-Flap Hysteresis & Circuit Breaker
+  const quicSg = scoreRelayNode({ id: 'sg-quic', region: 'SG', protocol: 'quic', rttMs: 28, lossRate: 0 }, { preferredRegion: 'SG' })
+  const tcpUs = scoreRelayNode({ id: 'us-tcp', region: 'US', protocol: 'tcp', rttMs: 140, lossRate: 0.04 }, { preferredRegion: 'SG' })
+  assert.ok(quicSg.score < tcpUs.score)
+  assert.ok(quicSg.quality > tcpUs.quality)
+
+  const relayCandidates = [
+    { id: 'relay-a', region: 'CN', protocol: 'udp', rttMs: 32, lossRate: 0 },
+    { id: 'relay-b', region: 'CN', protocol: 'udp', rttMs: 34, lossRate: 0 },
+  ]
+  const stayRes = selectOptimalRelays(relayCandidates, { currentRelayId: 'relay-b', switchThresholdPct: 0.15 })
+  assert.equal(stayRes.selected.id, 'relay-b')
+  assert.equal(stayRes.switched, false)
+
+  const degradedRes = selectOptimalRelays(
+    [
+      { id: 'relay-a', region: 'CN', protocol: 'udp', rttMs: 20, lossRate: 0 },
+      { id: 'relay-b', region: 'CN', protocol: 'udp', rttMs: 120, lossRate: 0.08 },
+    ],
+    { currentRelayId: 'relay-b', switchThresholdPct: 0.15 }
+  )
+  assert.equal(degradedRes.selected.id, 'relay-a')
+  assert.equal(degradedRes.switched, true)
+
+  const tracker = new RelayHealthTracker({ failureThreshold: 3, cooldownMs: 30000 })
+  tracker.recordSample('relay-flaky', { ok: false, rttMs: 999, now: 1000 })
+  tracker.recordSample('relay-flaky', { ok: false, rttMs: 999, now: 2000 })
+  assert.equal(tracker.getNodeHealth('relay-flaky', 2500).healthy, true)
+  tracker.recordSample('relay-flaky', { ok: false, rttMs: 999, now: 3000 })
+  assert.equal(tracker.getNodeHealth('relay-flaky', 4000).healthy, false)
+  assert.equal(tracker.getNodeHealth('relay-flaky', 35000).healthy, true)
+
+  const clusterRes = await probeRelayCluster(
+    [
+      { id: 'edge-hk', region: 'HK', protocol: 'quic', url: 'wss://hk.example.invalid' },
+      { id: 'edge-sg', region: 'SG', protocol: 'quic', url: 'wss://sg.example.invalid' },
+    ],
+    {
+      preferredRegion: 'SG',
+      probeFn: async (node) => ({
+        ...node,
+        ok: true,
+        rttMs: node.id === 'edge-sg' ? 24 : 26,
+      }),
+    }
+  )
+  assert.equal(clusterRes.ok, true)
+  assert.equal(clusterRes.recommended.id, 'edge-sg')
+
+  const pool = createRelayPoolService({
+    EASYREMOTE_TURN_URL: 'turn:198.51.100.2:3478',
+    EASYREMOTE_TURN_SECRET: 'cn-sec',
+    EASYREMOTE_TURN_REGION: 'CN',
+    EASYREMOTE_EXTRA_RELAYS_JSON: JSON.stringify([
+      { id: 'relay-sg', name: 'SG Edge', region: 'SG', urls: 'turn:203.0.113.9:3478', secret: 'sg-sec' },
+    ]),
+  })
+  pool.reportRelayHealth('relay-sg', { ok: true, rttMs: 18, lossRate: 0 })
+  pool.reportRelayHealth('relay-primary', { ok: true, rttMs: 85, lossRate: 0.02 })
+  const credsSg = await pool.resolveIceCredentials({ userId: 'u_sg', preferredRegion: 'SG' })
+  assert.equal(credsSg.recommendedRelayId, 'relay-sg')
+  assert.equal(credsSg.relayNodes[0].id, 'relay-sg')
+
+  console.log('[PASS] 11. Phase 3 macOS LaunchDaemon, Windows DXGI/SendInput, Striped FEC & Multi-Region Relay Scheduler')
 }
 
 async function main() {
@@ -1273,6 +1769,8 @@ async function main() {
     await testSprint3PlatformProviderAndRustPty(tempHome)
     await testTrue4kMediaPipelineContracts()
     await testSprint25StabilityAndWeakNet()
+    await testPhase2MultiSessionPwaAndTransfer()
+    await testPhase3DaemonWindowsFecAndRelayScheduler(tempHome)
     console.log('ALL CONTRACT & REGRESSION TESTS PASSED!')
   } finally {
     fs.rmSync(tempHome, { recursive: true, force: true })

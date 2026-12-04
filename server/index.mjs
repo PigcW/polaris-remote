@@ -29,7 +29,7 @@ import { startDiscoveryBeacon } from './modules/discoveryBeacon.mjs'
 import { loadCommercialExtension } from './modules/commercialExtension.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-let APP_VERSION = '1.0.3'
+let APP_VERSION = '1.0.4'
 try {
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'))
   if (typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -47,7 +47,17 @@ const TURN_SECRET = process.env.EASYREMOTE_TURN_SECRET || ''
 const SECOND_SCREEN_HTML_PATH = path.join(__dirname, 'secondScreenClient.html')
 
 const peersByClientId = new Map()
+const peerReconnectGraceTimers = new Map()
 const roomManager = new RoomManager()
+
+function cancelPeerReconnectGrace(clientId) {
+  if (!clientId) return
+  const existingTimer = peerReconnectGraceTimers.get(clientId)
+  if (existingTimer) {
+    clearTimeout(existingTimer)
+    peerReconnectGraceTimers.delete(clientId)
+  }
+}
 const relayStats = {
   framesForwarded: 0,
   bytesForwarded: 0,
@@ -263,12 +273,23 @@ function handleSessionRequest(ws, selfPeer, msg) {
     }
   }
 
+  const matchedCode = Boolean(
+    msg.requireCode &&
+      !bypassCodeForSameAccount &&
+      target.assistCode &&
+      String(msg.assistCode || '').toUpperCase() === target.assistCode.toUpperCase()
+  )
+  const autoAccept = (sameAccount && target.allowSameAccountControl !== false) || matchedCode
+  const reason = sameAccount ? 'same_account' : matchedCode ? 'assist_code' : 'confirmation'
+  const existingActive = roomManager.getActiveRoomForControlled(target.clientId)
+
   const { room, displacedRoom } = roomManager.createRoom({
     sessionId: msg.sessionId,
     controllerClientId: selfPeer.clientId,
     controlledClientId: target.clientId,
     mode: msg.mode || 'control',
     requireCode: Boolean(msg.requireCode && !bypassCodeForSameAccount),
+    deferTakeover: !autoAccept,
   })
 
   if (displacedRoom) {
@@ -284,15 +305,6 @@ function handleSessionRequest(ws, selfPeer, msg) {
     }
   }
 
-  const matchedCode = Boolean(
-    msg.requireCode &&
-      !bypassCodeForSameAccount &&
-      target.assistCode &&
-      String(msg.assistCode || '').toUpperCase() === target.assistCode.toUpperCase()
-  )
-  const autoAccept = (sameAccount && target.allowSameAccountControl !== false) || matchedCode
-  const reason = sameAccount ? 'same_account' : matchedCode ? 'assist_code' : 'confirmation'
-
   sendJson(target.ws, {
     type: WS_TYPES.SESSION_INCOMING,
     sessionId: room.sessionId,
@@ -304,6 +316,9 @@ function handleSessionRequest(ws, selfPeer, msg) {
     sameAccount,
     autoAccept,
     reason,
+    isTakeover: Boolean(displacedRoom),
+    replacesSessionId: displacedRoom?.sessionId || '',
+    hasActiveSession: Boolean(existingActive && existingActive.controllerClientId !== selfPeer.clientId),
   })
   return { ok: true, room }
 }
@@ -375,7 +390,8 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === API_PATHS.ICE_CREDENTIALS && req.method === 'GET') {
     const user = reqUrl.searchParams.get('user') || 'easyremote'
-    const payload = await relayPool.resolveIceCredentials({ userId: user })
+    const preferredRegion = reqUrl.searchParams.get('region') || ''
+    const payload = await relayPool.resolveIceCredentials({ userId: user, preferredRegion })
     return sendHttpJson(res, 200, payload)
   }
 
@@ -503,6 +519,7 @@ const FORWARDABLE_WS_TYPES = new Set([
   WS_TYPES.SESSION_ACCEPT,
   WS_TYPES.SESSION_REJECT,
   WS_TYPES.SESSION_CLOSE,
+  WS_TYPES.SESSION_RESUME,
   WS_TYPES.SESSION_CONTROL_MODE,
   'negotiate:info',
   'webrtc:offer',
@@ -580,7 +597,12 @@ wss.on('connection', (ws, req) => {
 
     if (msg.type === WS_TYPES.REGISTER) {
       currentClientId = msg.clientId
+      cancelPeerReconnectGrace(currentClientId)
       const existing = peersByClientId.get(currentClientId)
+      const activeHostRoom = roomManager.getActiveRoomForControlled(currentClientId)
+      const activeCtrlPeer = activeHostRoom
+        ? peersByClientId.get(activeHostRoom.controllerClientId)
+        : null
       const claimedAccountId = String(msg.accountId || '').trim()
       const verifiedAccountId = authService.resolveVerifiedAccountId(claimedAccountId, msg.accountToken)
       const peer = {
@@ -594,8 +616,8 @@ wss.on('connection', (ws, req) => {
         accountId: verifiedAccountId,
         accountVerified: Boolean(verifiedAccountId),
         allowSameAccountControl: msg.allowSameAccountControl !== false,
-        controlledBy: existing?.controlledBy || '',
-        controlledByClientId: existing?.controlledByClientId || '',
+        controlledBy: activeCtrlPeer?.name || existing?.controlledBy || '',
+        controlledByClientId: activeHostRoom?.controllerClientId || existing?.controlledByClientId || '',
         macAddress: String(msg.macAddress || existing?.macAddress || ''),
         specs: msg.specs || {},
         monitors: msg.monitors || [],
@@ -603,7 +625,7 @@ wss.on('connection', (ws, req) => {
         assistCode: msg.assistCode || '',
         capabilities: msg.capabilities || {},
         abilityMap: msg.abilityMap || null,
-        status: existing?.status || 'online',
+        status: activeHostRoom ? 'controlled' : existing?.status || 'online',
         ip: remoteIp,
         connectedAt: existing?.connectedAt || Date.now(),
       }
@@ -679,13 +701,27 @@ wss.on('connection', (ws, req) => {
       const acceptedRoom = roomManager.acceptRoom(msg.sessionId)
       if (hadTrackedRoom && !acceptedRoom) return
       const controllerPeer = peersByClientId.get(acceptedRoom?.controllerClientId || msg.toClientId)
+      if (acceptedRoom?.displacedRoom) {
+        const displacedPeer = peersByClientId.get(acceptedRoom.displacedRoom.controllerClientId)
+        if (displacedPeer) {
+          sendJson(displacedPeer.ws, {
+            type: WS_TYPES.SESSION_TAKEOVER,
+            sessionId: acceptedRoom.displacedRoom.sessionId,
+            byClientId: acceptedRoom.controllerClientId,
+            byName: controllerPeer?.name || '其他设备',
+            message: `您的会话已被 ${controllerPeer?.name || '其他设备'} 顶替接管`,
+          })
+        }
+      }
       selfPeer.status = 'controlled'
       selfPeer.controlledBy = controllerPeer?.name || ''
       selfPeer.controlledByClientId = acceptedRoom?.controllerClientId || msg.toClientId || ''
       broadcastPeers()
+    } else if (msg.type === WS_TYPES.SESSION_REJECT && msg.sessionId) {
+      roomManager.closeRoom(msg.sessionId, 'rejected')
     } else if (msg.type === WS_TYPES.SESSION_CLOSE && msg.sessionId) {
-      const closedRoom = roomManager.closeRoom(msg.sessionId, 'client_close')
-      if (closedRoom?.controlledClientId) {
+      const closedRoom = roomManager.closeRoom(msg.sessionId, msg.reason || 'client_close')
+      if (closedRoom?.controlledClientId && !roomManager.getActiveRoomForControlled(closedRoom.controlledClientId)) {
         const controlledPeer = peersByClientId.get(closedRoom.controlledClientId)
         if (controlledPeer) {
           controlledPeer.status = 'online'
@@ -696,6 +732,23 @@ wss.on('connection', (ws, req) => {
       broadcastPeers()
     } else if (msg.type === WS_TYPES.SESSION_CONTROL_MODE && msg.sessionId) {
       roomManager.setControlMode(msg.sessionId, msg.mode || 'control')
+    } else if (msg.type === WS_TYPES.SESSION_RESUME && msg.sessionId) {
+      const resumable = roomManager.findResumableRoom(msg.sessionId, selfPeer.clientId)
+      if (!resumable) {
+        sendJson(ws, {
+          type: WS_TYPES.SESSION_CLOSE,
+          sessionId: msg.sessionId,
+          reason: 'resume_expired',
+          message: '会话已过期，请重新发起连接',
+        })
+        return
+      }
+      if (!msg.toClientId) {
+        msg.toClientId =
+          resumable.controllerClientId === selfPeer.clientId
+            ? resumable.controlledClientId
+            : resumable.controllerClientId
+      }
     }
 
     if (msg.type === WS_TYPES.RELAY_FRAME || msg.type === WS_TYPES.RELAY_MEDIA_PACKET) {
@@ -716,6 +769,19 @@ wss.on('connection', (ws, req) => {
     }
 
     if (FORWARDABLE_WS_TYPES.has(msg.type)) {
+      if (
+        msg.sessionId &&
+        roomManager.isRoomDisplaced(msg.sessionId) &&
+        (msg.type === WS_TYPES.SESSION_CLOSE ||
+          msg.type === 'webrtc:offer' ||
+          msg.type === 'webrtc:answer' ||
+          msg.type === 'webrtc:ice' ||
+          msg.type === WS_TYPES.RELAY_CHANNEL ||
+          msg.type === WS_TYPES.RELAY_FRAME ||
+          msg.type === WS_TYPES.RELAY_MEDIA_PACKET)
+      ) {
+        return
+      }
       const target = peersByClientId.get(msg.toClientId)
       if (target) {
         sendJson(target.ws, { ...msg, fromClientId: selfPeer.clientId })
@@ -734,19 +800,73 @@ wss.on('connection', (ws, req) => {
   ws.on('close', () => {
     secondScreenHub.cleanupSocket(ws, ssState, currentClientId)
     if (currentClientId) {
-      const affectedRooms = roomManager.cleanupPeerRooms(currentClientId)
-      for (const room of affectedRooms) {
-        const controlledPeer = peersByClientId.get(room.controlledClientId)
-        if (controlledPeer) {
-          controlledPeer.status = 'online'
-          controlledPeer.controlledBy = ''
-          controlledPeer.controlledByClientId = ''
-        }
-      }
       const leavingPeer = peersByClientId.get(currentClientId)
+      if (leavingPeer && leavingPeer.ws !== ws) {
+        return
+      }
+      const openRooms = roomManager.getOpenRoomsForPeer(currentClientId)
       peersByClientId.delete(currentClientId)
       if (!leavingPeer?.ephemeral) {
         broadcastPeers()
+      }
+      if (openRooms.length > 0) {
+        for (const room of openRooms) {
+          const survivorId =
+            room.controllerClientId === currentClientId
+              ? room.controlledClientId
+              : room.controllerClientId
+          const survivor = peersByClientId.get(survivorId)
+          if (survivor && survivor.ws.readyState === survivor.ws.OPEN) {
+            sendJson(survivor.ws, {
+              type: WS_TYPES.SESSION_PEER_RECONNECTING,
+              sessionId: room.sessionId,
+              fromClientId: currentClientId,
+              graceMs: 12000,
+              message:
+                room.controllerClientId === currentClientId
+                  ? '主控端网络波动，等待 12 秒内自动恢复...'
+                  : '被控端网络波动，正在尝试无感重连...',
+            })
+          }
+        }
+        cancelPeerReconnectGrace(currentClientId)
+        const timer = setTimeout(() => {
+          peerReconnectGraceTimers.delete(currentClientId)
+          if (peersByClientId.has(currentClientId)) return
+          const affectedRooms = roomManager.cleanupPeerRooms(currentClientId)
+          for (const room of affectedRooms) {
+            const survivorId =
+              room.controllerClientId === currentClientId
+                ? room.controlledClientId
+                : room.controllerClientId
+            const survivor = peersByClientId.get(survivorId)
+            if (survivor && survivor.ws.readyState === survivor.ws.OPEN) {
+              sendJson(survivor.ws, {
+                type: WS_TYPES.SESSION_CLOSE,
+                sessionId: room.sessionId,
+                fromClientId: currentClientId,
+                reason: 'peer_disconnect',
+                message:
+                  room.controllerClientId === currentClientId
+                    ? '主控端连接已意外断开'
+                    : '被控端连接已意外断开',
+              })
+            }
+            if (!roomManager.getActiveRoomForControlled(room.controlledClientId)) {
+              const controlledPeer = peersByClientId.get(room.controlledClientId)
+              if (controlledPeer) {
+                controlledPeer.status = 'online'
+                controlledPeer.controlledBy = ''
+                controlledPeer.controlledByClientId = ''
+              }
+            }
+          }
+          if (affectedRooms.length > 0) {
+            broadcastPeers()
+          }
+        }, 12000)
+        timer.unref?.()
+        peerReconnectGraceTimers.set(currentClientId, timer)
       }
     }
   })

@@ -149,6 +149,7 @@ contextBridge.exposeInMainWorld('easyRemoteNative', {
   onRemotePortClosed: (cb) => subscribe('native:remotePortClosed', cb),
   setPreventSleep: (enabled) => ipcRenderer.invoke('native:setPreventSleep', enabled),
   lockScreen: () => ipcRenderer.invoke('native:lockScreen'),
+  getDaemonStatus: () => ipcRenderer.invoke('native:getDaemonStatus'),
   getLocalActionToken: () => ipcRenderer.invoke('native:getLocalActionToken'),
   updateGetState: () => ipcRenderer.invoke('native:updateGetState'),
   updateCheck: (opts) => ipcRenderer.invoke('native:updateCheck', opts),

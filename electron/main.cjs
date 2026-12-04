@@ -58,14 +58,21 @@ const mainState = {
     systemSuspended: false,
   },
   lastLowPower: null,
+  privacyConfig: {
+    mode: 'off',
+    screensaverPreset: 'preset-brand',
+    customWallpaper: '',
+  },
 }
 const renderCrashTimestamps = []
 
 function computeLowPowerState() {
+  const hasActiveMediaStream = Boolean(hostAgent?.mediaStreams && hostAgent.mediaStreams.size > 0)
   const hasActiveSession =
     (Number(mainState.trayStatus.activeControlledCount) || 0) > 0 ||
     (Number(mainState.trayStatus.activeControllingCount) || 0) > 0 ||
-    activeVirtualDisplayIds.size > 0
+    activeVirtualDisplayIds.size > 0 ||
+    hasActiveMediaStream
   const hiddenOrMin =
     !mainWindow ||
     mainWindow.isDestroyed() ||
@@ -77,6 +84,7 @@ function computeLowPowerState() {
   const lowPower = (!hasActiveSession && hiddenOrMin) || (!hasActiveSession && systemAsleep)
   return {
     lowPower,
+    unattendedContinuity: Boolean(mainState.powerState.screenLocked && hasActiveSession),
     hidden: Boolean(mainState.powerState.hidden || !mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()),
     minimized: Boolean(mainState.powerState.minimized),
     screenLocked: Boolean(mainState.powerState.screenLocked),
@@ -84,7 +92,7 @@ function computeLowPowerState() {
   }
 }
 
-function syncPowerMode() {
+function syncPowerMode(forceBroadcast = false) {
   const next = computeLowPowerState()
   if (mainWindow && !mainWindow.isDestroyed()) {
     try {
@@ -93,7 +101,7 @@ function syncPowerMode() {
       // ignore if webContents unavailable
     }
   }
-  if (mainState.lastLowPower !== next.lowPower) {
+  if (forceBroadcast || mainState.lastLowPower !== next.lowPower) {
     mainState.lastLowPower = next.lowPower
     broadcastToRenderers(IPC_EVENTS.APP_POWER_STATE, next)
   }
@@ -118,6 +126,9 @@ let polarisUpdater = null
 let updateLaunchTimer = null
 let updatePeriodicTimer = null
 let privacyWindows = []
+let privacyWindowsByDisplayId = new Map()
+let privacyLevelGuardTimer = null
+let privacyDisplaySyncTimer = null
 let drawOverlayWin = null
 const terminalWindows = new Map()
 const chromeWindows = new Map()
@@ -318,11 +329,30 @@ function sendClipboardEvent(payload) {
 }
 
 function closePrivacyCurtain() {
+  if (privacyLevelGuardTimer) {
+    clearInterval(privacyLevelGuardTimer)
+    privacyLevelGuardTimer = null
+  }
+  if (privacyDisplaySyncTimer) {
+    clearTimeout(privacyDisplaySyncTimer)
+    privacyDisplaySyncTimer = null
+  }
+  mainState.privacyConfig = {
+    mode: 'off',
+    screensaverPreset: 'preset-brand',
+    customWallpaper: '',
+  }
+  for (const win of privacyWindowsByDisplayId.values()) {
+    if (win && !win.isDestroyed()) {
+      win.close()
+    }
+  }
   for (const win of privacyWindows) {
     if (win && !win.isDestroyed()) {
       win.close()
     }
   }
+  privacyWindowsByDisplayId.clear()
   privacyWindows = []
   try {
     globalShortcut.unregister(mainState.localUnlockShortcut)
@@ -332,12 +362,18 @@ function closePrivacyCurtain() {
 }
 
 function showPrivacyCurtain({ mode = 'blank', screensaverPreset = 'preset-brand', customWallpaper = '' } = {}) {
-  closePrivacyCurtain()
-  if (!mode || mode === 'off') return { ok: true, active: false }
+  if (!mode || mode === 'off') {
+    closePrivacyCurtain()
+    return { ok: true, active: false }
+  }
 
+  mainState.privacyConfig = { mode, screensaverPreset, customWallpaper }
   const displays = screen.getAllDisplays()
+  const activeIds = new Set(displays.map((d) => d.id))
   const titleText =
     mode === 'screensaver' ? '远程办公护盾屏保运行中' : '远程隐私防偷窥模式已开启'
+  const subText = '北极星 Polaris 正在远程操作此电脑，本地屏幕已隐藏'
+  const hintText = `按 ${formatUnlockShortcutLabel(mainState.localUnlockShortcut)} 可强制本地退出隐私屏`
   const presetMap = {
     'preset-brand': 'linear-gradient(135deg, #081229 0%, #15316B 50%, #0E58A8 100%)',
     'preset-aurora': 'linear-gradient(135deg, #0B1B2B 0%, #124E5B 55%, #16A085 100%)',
@@ -357,12 +393,45 @@ function showPrivacyCurtain({ mode = 'blank', screensaverPreset = 'preset-brand'
         ? presetMap[screensaverPreset] || presetMap['preset-brand']
         : '#020408'
 
+  for (const [dispId, oldWin] of Array.from(privacyWindowsByDisplayId.entries())) {
+    if (!activeIds.has(dispId) || !oldWin || oldWin.isDestroyed()) {
+      if (oldWin && !oldWin.isDestroyed()) oldWin.close()
+      privacyWindowsByDisplayId.delete(dispId)
+    }
+  }
+
   for (const disp of displays) {
+    const existing = privacyWindowsByDisplayId.get(disp.id)
+    if (existing && !existing.isDestroyed()) {
+      try {
+        existing.setBounds(disp.bounds, false)
+        existing.setAlwaysOnTop(true, 'screen-saver', 1)
+        existing.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+        existing.setContentProtection(true)
+        existing.moveTop()
+        existing.webContents
+          .executeJavaScript(
+            `(() => {
+              document.body.style.background = ${JSON.stringify(bgStyle)};
+              const t = document.getElementById('er-priv-title');
+              const h = document.getElementById('er-priv-hint');
+              if (t) t.textContent = ${JSON.stringify(titleText)};
+              if (h) h.textContent = ${JSON.stringify(hintText)};
+            })();`
+          )
+          .catch(() => {})
+      } catch {
+        // fallback handled if window became invalid
+      }
+      continue
+    }
+
     const win = new BrowserWindow({
       x: disp.bounds.x,
       y: disp.bounds.y,
       width: disp.bounds.width,
       height: disp.bounds.height,
+      title: 'PolarisPrivacyCurtain',
       frame: false,
       transparent: false,
       resizable: false,
@@ -378,22 +447,39 @@ function showPrivacyCurtain({ mode = 'blank', screensaverPreset = 'preset-brand'
         nodeIntegration: false,
       },
     })
-    win.setAlwaysOnTop(true, 'screen-saver')
+    win.setAlwaysOnTop(true, 'screen-saver', 1)
     win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
     win.setIgnoreMouseEvents(true)
     win.setContentProtection(true)
     const html = `<!doctype html><html><body style="margin:0;width:100vw;height:100vh;background:${bgStyle};color:#e5e7eb;display:flex;flex-direction:column;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,sans-serif;user-select:none;">
       <div style="padding:18px 28px;border-radius:16px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);text-align:center;">
-        <div style="font-size:18px;font-weight:600;margin-bottom:8px;">${titleText}</div>
-        <div style="font-size:13px;color:#9ca3af;">北极星 Polaris 正在远程操作此电脑，本地屏幕已隐藏</div>
-        <div style="font-size:12px;color:#60a5fa;margin-top:10px;">按 ${formatUnlockShortcutLabel(mainState.localUnlockShortcut)} 可强制本地退出隐私屏</div>
+        <div id="er-priv-title" style="font-size:18px;font-weight:600;margin-bottom:8px;">${titleText}</div>
+        <div style="font-size:13px;color:#9ca3af;">${subText}</div>
+        <div id="er-priv-hint" style="font-size:12px;color:#60a5fa;margin-top:10px;">${hintText}</div>
       </div>
     </body></html>`
     win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
-    privacyWindows.push(win)
+    privacyWindowsByDisplayId.set(disp.id, win)
   }
 
+  privacyWindows = Array.from(privacyWindowsByDisplayId.values())
   registerPrivacyUnlockHotkey()
+
+  if (!privacyLevelGuardTimer) {
+    privacyLevelGuardTimer = setInterval(() => {
+      if (!mainState.privacyConfig || mainState.privacyConfig.mode === 'off') {
+        clearInterval(privacyLevelGuardTimer)
+        privacyLevelGuardTimer = null
+        return
+      }
+      for (const win of privacyWindowsByDisplayId.values()) {
+        if (win && !win.isDestroyed()) {
+          win.setAlwaysOnTop(true, 'screen-saver', 1)
+          win.moveTop()
+        }
+      }
+    }, 1200)
+  }
 
   return { ok: true, active: true, mode, displayCount: privacyWindows.length }
 }
@@ -909,12 +995,31 @@ app.whenReady().then(async () => {
   })
   powerMonitor.on('lock-screen', () => {
     mainState.powerState.screenLocked = true
-    syncPowerMode()
+    syncPowerMode(true)
   })
   powerMonitor.on('unlock-screen', () => {
     mainState.powerState.screenLocked = false
-    syncPowerMode()
+    syncPowerMode(true)
+    if (hostAgent?.mediaStreams && hostAgent.mediaStreams.size > 0) {
+      for (const streamId of hostAgent.mediaStreams.keys()) {
+        hostAgent.requestNativeKeyframe(streamId)
+      }
+    }
   })
+
+  const schedulePrivacyDisplaySync = () => {
+    if (!mainState.privacyConfig || mainState.privacyConfig.mode === 'off') return
+    if (privacyDisplaySyncTimer) clearTimeout(privacyDisplaySyncTimer)
+    privacyDisplaySyncTimer = setTimeout(() => {
+      privacyDisplaySyncTimer = null
+      if (mainState.privacyConfig && mainState.privacyConfig.mode !== 'off') {
+        showPrivacyCurtain(mainState.privacyConfig)
+      }
+    }, 150)
+  }
+  screen.on('display-added', schedulePrivacyDisplaySync)
+  screen.on('display-removed', schedulePrivacyDisplaySync)
+  screen.on('display-metrics-changed', schedulePrivacyDisplaySync)
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
@@ -955,10 +1060,13 @@ app.on('before-quit', async () => {
   pipWindows.clear()
   clipboardSyncSubscribers.clear()
   updateClipboardMonitor()
+  for (const vdId of Array.from(activeVirtualDisplayIds)) {
+    await hostAgent?.removeVirtualDisplay?.(vdId).catch(() => {})
+  }
+  activeVirtualDisplayIds.clear()
   await hostAgent?.dispose()
   embeddedService?.stop()
   embeddedDaemon?.stop()
-  activeVirtualDisplayIds.clear()
   syncSecondScreenWakeLock()
   if (mainState.sleepBlockerId !== null && powerSaveBlocker.isStarted(mainState.sleepBlockerId)) {
     powerSaveBlocker.stop(mainState.sleepBlockerId)

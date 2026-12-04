@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import { getDefaultIceServers } from '../../shared/endpoints.mjs'
+import { RelayHealthTracker } from '../../shared/relayScheduler.mjs'
 
 /**
  * Generates time-limited HMAC-SHA1 coturn credentials (RFC 5389 / coturn use-auth-secret).
@@ -124,6 +125,7 @@ export function createRelayPoolService(env = process.env, { fetchImpl = fetch } 
   }
 
   let cfCache = null // { servers: RTCIceServer[], expiresAtMs: number }
+  const healthTracker = new RelayHealthTracker()
 
   async function getCachedCloudflareTurn() {
     if (!cfTokenId || !cfApiToken) return []
@@ -150,17 +152,22 @@ export function createRelayPoolService(env = process.env, { fetchImpl = fetch } 
     return staticRelays.length > 0 || Boolean(cfTokenId && cfApiToken)
   }
 
-  async function resolveIceCredentials({ userId = 'easyremote' } = {}) {
+  async function resolveIceCredentials({
+    userId = 'easyremote',
+    preferredRegion = '',
+    preferQuic = true,
+  } = {}) {
     const iceServers = [...getDefaultIceServers(null, 6)]
-    const relayNodes = []
+    const candidates = []
 
     const cfServers = await getCachedCloudflareTurn()
     if (cfServers.length > 0) {
-      iceServers.push(...cfServers)
-      relayNodes.push({
+      candidates.push({
         id: 'relay-cf-turn',
         name: 'Cloudflare Realtime 全球免费中转',
         region: 'Global',
+        protocol: 'udp',
+        servers: cfServers,
       })
     }
 
@@ -171,9 +178,41 @@ export function createRelayPoolService(env = process.env, { fetchImpl = fetch } 
         ttlSeconds,
       })
       if (built) {
-        iceServers.push(built.iceServer)
-        relayNodes.push(built.node)
+        const urlsList = Array.isArray(built.iceServer.urls)
+          ? built.iceServer.urls
+          : [built.iceServer.urls]
+        const protocol = urlsList.some((u) => String(u).includes('quic'))
+          ? 'quic'
+          : urlsList.some((u) => String(u).startsWith('turns:'))
+            ? 'tls'
+            : 'udp'
+        candidates.push({
+          ...built.node,
+          protocol,
+          servers: [built.iceServer],
+        })
       }
+    }
+
+    const selection = healthTracker.rankNodes(candidates, {
+      preferredRegion,
+      preferQuic,
+    })
+
+    const relayNodes = []
+    for (const ranked of selection.ranked) {
+      if (Array.isArray(ranked.servers)) {
+        iceServers.push(...ranked.servers)
+      }
+      relayNodes.push({
+        id: ranked.id,
+        name: ranked.name,
+        region: ranked.region,
+        protocol: ranked.protocol,
+        score: ranked.score,
+        quality: ranked.quality,
+        healthy: ranked.healthy,
+      })
     }
 
     const turnEnabled = relayNodes.length > 0
@@ -181,6 +220,7 @@ export function createRelayPoolService(env = process.env, { fetchImpl = fetch } 
       ok: true,
       iceServers,
       relayNodes,
+      recommendedRelayId: selection.selected?.id || null,
       relayBitrateCapKbps,
       relayPreferHevc,
       turnEnabled,
@@ -188,8 +228,18 @@ export function createRelayPoolService(env = process.env, { fetchImpl = fetch } 
     }
   }
 
+  function reportRelayHealth(nodeId, sample) {
+    return healthTracker.recordSample(nodeId, sample)
+  }
+
+  function getClusterStatus(nodes = staticRelays, options = {}) {
+    return healthTracker.rankNodes(nodes, options)
+  }
+
   return {
     hasAnyTurn,
     resolveIceCredentials,
+    reportRelayHealth,
+    getClusterStatus,
   }
 }

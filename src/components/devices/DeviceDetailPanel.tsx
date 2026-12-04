@@ -235,11 +235,8 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
             </span>
           </div>
           <button
-            onClick={() => {
-              if (device.isLivePeer && device.isSameAccount) takeoverDevice(device.id)
-              else setConfirmModal('takeover')
-            }}
-            className="rounded-full bg-[var(--er-surface)] px-3.5 py-1 text-[11.5px] font-semibold text-[var(--er-text)] shadow-[var(--er-btn-shadow)] hover:bg-[var(--er-hover)]"
+            onClick={() => setConfirmModal('takeover')}
+            className="shrink-0 rounded-full bg-[var(--er-surface)] px-3.5 py-1 text-[11.5px] font-semibold text-[var(--er-text)] shadow-[var(--er-btn-shadow)] hover:bg-[var(--er-hover)]"
           >
             直接全屏接管
           </button>
@@ -400,7 +397,7 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
           </button>
 
           {specsOpen && (
-            <div className="er-pop-in absolute right-0 top-11 z-40 w-72 rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-4 text-[var(--er-text)] shadow-[var(--er-popover-shadow)]">
+            <div className="er-pop-in absolute right-0 top-11 z-40 w-72 max-w-[calc(100vw-24px)] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-4 text-[var(--er-text)] shadow-[var(--er-popover-shadow)]">
               <div className="mb-3 flex items-center justify-between border-b border-[var(--er-border)] pb-2">
                 <span className="flex items-center gap-1.5 text-[12.5px] font-semibold">
                   <Cpu className="h-3.5 w-3.5 text-[var(--er-accent)]" /> 硬件规格
@@ -831,8 +828,8 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
 
       {/* Confirmation Modals */}
       {confirmModal && (
-        <div className="er-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-sm">
-          <div className="er-pop-in w-[380px] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-6 shadow-[var(--er-popover-shadow)]">
+        <div className="er-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 backdrop-blur-sm">
+          <div className="er-pop-in w-[380px] max-w-[calc(100vw-24px)] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-6 shadow-[var(--er-popover-shadow)]">
             <h3 className="text-[16px] font-semibold text-[var(--er-text)]">
               {confirmModal === 'takeover'
                 ? '接管当前设备'
@@ -844,20 +841,31 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
             </h3>
             <p className="mt-2 text-[13px] leading-relaxed text-[var(--er-text-2)]">
               {confirmModal === 'takeover'
-                ? `当前设备正在被「${device.controlledBy ?? '其他设备'}」控制中，接管设备后将断开对方控制并发起远控。`
+                ? `当前设备正在被「${device.controlledBy ?? '其他设备'}」控制中；选择「接管远控」将断开对方控制，或可先以只读方式观看。`
                 : confirmModal === 'restart'
                   ? '请确保已保存所有工作，确定重启被控端吗？'
                   : confirmModal === 'shutdown'
                     ? '请确保已保存所有工作，确定关机吗？'
                     : `确定从当前账号设备列表移除「${device.name}」吗？`}
             </p>
-            <div className="mt-5 flex justify-end gap-2.5">
+            <div className="mt-5 flex flex-wrap justify-end gap-2">
               <button
                 onClick={() => setConfirmModal(null)}
-                className="rounded-xl border border-[var(--er-border)] bg-[var(--er-subtle)] px-4 py-2 text-[13px] font-medium text-[var(--er-text-2)] hover:text-[var(--er-text)]"
+                className="rounded-xl border border-[var(--er-border)] bg-[var(--er-subtle)] px-3.5 py-2 text-[13px] font-medium text-[var(--er-text-2)] hover:text-[var(--er-text)]"
               >
                 取消
               </button>
+              {confirmModal === 'takeover' && (
+                <button
+                  onClick={() => {
+                    setConfirmModal(null)
+                    startSession(device, { mode: 'view' })
+                  }}
+                  className="rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] px-3.5 py-2 text-[13px] font-medium text-[var(--er-text)] hover:bg-[var(--er-hover)]"
+                >
+                  仅观看模式
+                </button>
+              )}
               <button
                 onClick={() => {
                   const action = confirmModal
@@ -882,8 +890,8 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
 
       {/* Add Quick App Modal */}
       {addAppModal && (
-        <div className="er-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-sm">
-          <div className="er-pop-in w-[380px] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-6 shadow-[var(--er-popover-shadow)]">
+        <div className="er-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 backdrop-blur-sm">
+          <div className="er-pop-in w-[380px] max-w-[calc(100vw-24px)] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-6 shadow-[var(--er-popover-shadow)]">
             <div className="mb-3 flex items-center justify-between">
               <h3 className="text-[15px] font-semibold text-[var(--er-text)]">添加快速启动应用</h3>
               <button
@@ -938,8 +946,8 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
 
       {/* Touch ID Device Lockscreen Password Vault Modal */}
       {unlockModalOpen && (
-        <div className="er-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-sm">
-          <div className="er-pop-in w-[400px] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-6 shadow-[var(--er-popover-shadow)]">
+        <div className="er-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 backdrop-blur-sm">
+          <div className="er-pop-in w-[400px] max-w-[calc(100vw-24px)] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-6 shadow-[var(--er-popover-shadow)]">
             <div className="mb-3 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--er-accent-tint)] text-[var(--er-accent)]">

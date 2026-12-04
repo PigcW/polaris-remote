@@ -147,11 +147,7 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
       return
     }
     if (dev.status === 'controlled' && dev.controlledByClientId !== clientId) {
-      if (dev.isLivePeer && dev.isSameAccount) {
-        takeoverDevice(dev.id)
-      } else {
-        setTakeoverPromptDevice(dev)
-      }
+      setTakeoverPromptDevice(dev)
       return
     }
     if (dev.status !== 'online') {
@@ -235,7 +231,7 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
           <div className="flex items-center gap-2">
             {visibleDevices.length > 0 && (
               visibleDevices.length >= 4 || searchExpanded || query.length > 0 ? (
-                <div className="er-pop-in er-input-box h-8 w-[240px] px-2.5">
+                <div className="er-pop-in er-input-box h-8 w-[240px] max-w-[55vw] px-2.5">
                   <Search className="h-3.5 w-3.5 shrink-0 text-[var(--er-text-3)]" />
                   <input
                     autoFocus={searchExpanded && query.length === 0}
@@ -492,18 +488,28 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
 
       {/* Screen-Click Takeover Confirmation Modal */}
       {takeoverPromptDevice && (
-        <div className="er-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-sm">
-          <div className="er-pop-in w-[380px] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-6 shadow-[var(--er-popover-shadow)]">
+        <div className="er-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 backdrop-blur-sm">
+          <div className="er-pop-in w-[380px] max-w-[calc(100vw-24px)] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-6 shadow-[var(--er-popover-shadow)]">
             <h3 className="text-[16px] font-semibold text-[var(--er-text)]">接管当前设备</h3>
             <p className="mt-2 text-[13px] leading-relaxed text-[var(--er-text-2)]">
-              当前设备正在被「{takeoverPromptDevice.controlledBy ?? '其他设备'}」控制中，接管设备后将断开对方控制并发起远控。
+              当前设备正在被「{takeoverPromptDevice.controlledBy ?? '其他设备'}」控制中；选择「接管远控」将断开对方控制，或可仅以只读方式观看。
             </p>
-            <div className="mt-5 flex justify-end gap-2.5">
+            <div className="mt-5 flex flex-wrap justify-end gap-2">
               <button
                 onClick={() => setTakeoverPromptDevice(null)}
-                className="rounded-xl border border-[var(--er-border)] bg-[var(--er-subtle)] px-4 py-2 text-[13px] font-medium text-[var(--er-text-2)] hover:text-[var(--er-text)]"
+                className="rounded-xl border border-[var(--er-border)] bg-[var(--er-subtle)] px-3.5 py-2 text-[13px] font-medium text-[var(--er-text-2)] hover:text-[var(--er-text)]"
               >
                 取消
+              </button>
+              <button
+                onClick={() => {
+                  const target = takeoverPromptDevice
+                  setTakeoverPromptDevice(null)
+                  startSession(target, { mode: 'view' })
+                }}
+                className="rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] px-3.5 py-2 text-[13px] font-medium text-[var(--er-text)] hover:bg-[var(--er-hover)]"
+              >
+                仅观看模式
               </button>
               <button
                 onClick={() => {
@@ -513,7 +519,7 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
                 }}
                 className="rounded-xl bg-[var(--er-cta-bg)] px-4 py-2 text-[13px] font-semibold text-[var(--er-cta-text)] hover:opacity-90"
               >
-                接管远控
+                确认接管控制
               </button>
             </div>
           </div>
@@ -610,8 +616,8 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
 
       {/* Inline Rename Modal */}
       {renameTarget && (
-        <div className="er-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-sm">
-          <div className="er-pop-in w-[340px] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-5 shadow-[var(--er-popover-shadow)]">
+        <div className="er-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 backdrop-blur-sm">
+          <div className="er-pop-in w-[340px] max-w-[calc(100vw-24px)] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-5 shadow-[var(--er-popover-shadow)]">
             <h3 className="mb-3 text-[14px] font-semibold text-[var(--er-text)]">重命名设备</h3>
             <input
               autoFocus

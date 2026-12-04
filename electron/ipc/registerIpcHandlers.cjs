@@ -1059,6 +1059,46 @@ function registerIpcHandlers(deps) {
 
   ipcMain.handle(IPC_CHANNELS.LOCK_SCREEN, async () => getHostAgent().lockScreen())
 
+  ipcMain.handle(IPC_CHANNELS.GET_DAEMON_STATUS, async () => {
+    try {
+      const mod = await import('../../shared/unattendedDaemon.mjs')
+      const plistPath = mod.DAEMON_PLIST_PATH
+      const label = mod.DAEMON_LABEL
+      const installed = process.platform === 'darwin' ? fs.existsSync(plistPath) : false
+      let parsed = { installed, running: false, pid: null, lastExitCode: null }
+      if (process.platform === 'darwin') {
+        const raw = await new Promise((resolve) => {
+          execFile('launchctl', ['print', `system/${label}`], { timeout: 2000 }, (_err, stdout) => {
+            resolve(String(stdout || ''))
+          })
+        })
+        if (raw) {
+          parsed = mod.parseLaunchctlStatus(raw, { label })
+        }
+      }
+      return {
+        ok: true,
+        platform: process.platform,
+        label,
+        plistPath,
+        installed: installed || Boolean(parsed.installed),
+        running: Boolean(parsed.running),
+        pid: parsed.pid ?? null,
+        lastExitCode: parsed.lastExitCode ?? null,
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        platform: process.platform,
+        label: 'com.polaris.remote.daemon',
+        plistPath: '/Library/LaunchDaemons/com.polaris.remote.daemon.plist',
+        installed: false,
+        running: false,
+        error: err?.message || 'daemon_status_failed',
+      }
+    }
+  })
+
   ipcMain.handle(IPC_CHANNELS.GET_LOCAL_ACTION_TOKEN, async () => {
     try {
       const tokenPath = path.join(

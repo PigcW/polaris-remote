@@ -755,6 +755,19 @@ static std::string runCommandJson(const std::string& inputStr) {
       if (probe) CFRelease(probe);
 
       NSString* lastHash = [cmd[@"lastHash"] isKindOfClass:[NSString class]] ? cmd[@"lastHash"] : @"";
+      BOOL cursorVisible = CGCursorIsVisible() ? YES : NO;
+      if (!cursorVisible) {
+        NSString* hiddenHash = @"HIDDEN";
+        BOOL changed = ![hiddenHash isEqualToString:lastHash];
+        return [toJsonString(@{
+          @"ok": @YES,
+          @"changed": @(changed),
+          @"shapeHash": hiddenHash,
+          @"x": @(loc.x),
+          @"y": @(loc.y),
+          @"visible": @NO
+        }) UTF8String];
+      }
       NSCursor* cur = [NSCursor currentSystemCursor];
       if (!cur) {
         return [toJsonString(@{ @"ok": @YES, @"changed": @NO, @"visible": @NO }) UTF8String];
@@ -829,7 +842,7 @@ static std::string runCommandJson(const std::string& inputStr) {
       hval *= 1099511628211ULL;
       hval ^= (uint64_t)llround(outHy * 100);
       hval *= 1099511628211ULL;
-      NSString* shapeHash = [NSString stringWithFormat:@"%016llx", (unsigned long long)hval];
+      NSString* shapeHash = [NSString stringWithFormat:@"V_%016llx", (unsigned long long)hval];
 
       if (lastHash.length > 0 && [shapeHash isEqualToString:lastHash]) {
         return [toJsonString(@{

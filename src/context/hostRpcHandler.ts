@@ -10,10 +10,15 @@ export interface HostRpcDeps {
   activeHostDisplayIndexRef: React.MutableRefObject<number>
   activeHostAudioStreamIdRef: React.MutableRefObject<string | null>
   activeHostNativeStreamIdRef: React.MutableRefObject<string | null>
+  activeHostShowsCursorRef?: React.MutableRefObject<boolean>
   screenRecordingGrantedRef: React.MutableRefObject<boolean>
   activeHostPeerIdRef: React.MutableRefObject<string | null>
   isAuthorizedSnapshotPeer?: (fromClientId: string) => boolean
   onNativeVideoActive?: (active: boolean) => void
+  onPrivacyScreenChanged?: (mode: string) => void
+  onSystemMuteChanged?: (muted: boolean) => void
+  onVirtualDisplayCreated?: (displayId: number) => void
+  onVirtualDisplayRemoved?: (displayId: number) => void
   buildTunnelWsUrl: (
     baseSignalUrl: string,
     tunnelId: string,
@@ -235,34 +240,49 @@ export function createHostRpcHandler(deps: HostRpcDeps) {
         case RPC_ACTIONS.SYSTEM_METRICS:
           reply(true, await bridge.getSystemMetrics())
           break
-        case RPC_ACTIONS.PRIVACY_SCREEN:
-          reply(
-            true,
-            await bridge.setPrivacyScreen({
-              mode: payload?.mode || 'off',
-              screensaverPreset: payload?.screensaverPreset,
-              customWallpaper: payload?.customWallpaper,
-            })
-          )
+        case RPC_ACTIONS.PRIVACY_SCREEN: {
+          const mode = payload?.mode || 'off'
+          const privRes = await bridge.setPrivacyScreen({
+            mode,
+            screensaverPreset: payload?.screensaverPreset,
+            customWallpaper: payload?.customWallpaper,
+          })
+          if (privRes?.ok !== false) {
+            deps.onPrivacyScreenChanged?.(mode)
+          }
+          reply(true, privRes)
           break
-        case RPC_ACTIONS.SYSTEM_MUTE:
-          reply(true, await bridge.setSystemMute(Boolean(payload?.muted)))
+        }
+        case RPC_ACTIONS.SYSTEM_MUTE: {
+          const muted = Boolean(payload?.muted)
+          const muteRes = await bridge.setSystemMute(muted)
+          if (muteRes?.ok !== false) {
+            deps.onSystemMuteChanged?.(muted)
+          }
+          reply(true, muteRes)
           break
-        case RPC_ACTIONS.CREATE_VIRTUAL_DISPLAY:
-          reply(
-            true,
-            await bridge.createVirtualDisplay({
-              width: Number(payload?.width) || 1920,
-              height: Number(payload?.height) || 1080,
-              refreshRate: payload?.refreshRate ? Number(payload.refreshRate) : undefined,
-              hiDPI: payload?.hiDPI,
-              name: payload?.name,
-            })
-          )
+        }
+        case RPC_ACTIONS.CREATE_VIRTUAL_DISPLAY: {
+          const vdRes = await bridge.createVirtualDisplay({
+            width: Number(payload?.width) || 1920,
+            height: Number(payload?.height) || 1080,
+            refreshRate: payload?.refreshRate ? Number(payload.refreshRate) : undefined,
+            hiDPI: payload?.hiDPI,
+            name: payload?.name,
+          })
+          if (vdRes?.ok && typeof vdRes.displayId === 'number') {
+            deps.onVirtualDisplayCreated?.(vdRes.displayId)
+          }
+          reply(true, vdRes)
           break
-        case RPC_ACTIONS.REMOVE_VIRTUAL_DISPLAY:
-          reply(true, await bridge.removeVirtualDisplay(payload?.displayId))
+        }
+        case RPC_ACTIONS.REMOVE_VIRTUAL_DISPLAY: {
+          const did = Number(payload?.displayId || 0)
+          const rmRes = await bridge.removeVirtualDisplay(payload?.displayId)
+          if (did) deps.onVirtualDisplayRemoved?.(did)
+          reply(true, rmRes)
           break
+        }
         case RPC_ACTIONS.OPEN_ACCESSIBILITY: {
           const p = await bridge.injectInput({ type: 'prompt_accessibility' })
           await bridge.openAccessibilitySettings()
@@ -291,6 +311,10 @@ export function createHostRpcHandler(deps: HostRpcDeps) {
           const targetWidth = Math.max(320, Math.round((rawW * scaleDown) / 2) * 2)
           const targetHeight = Math.max(240, Math.round((rawH * scaleDown) / 2) * 2)
           const defaultBitrate = targetWidth >= 3000 ? 40_000_000 : 16_000_000
+          const showsCursor = Boolean(payload?.showsCursor)
+          if (deps.activeHostShowsCursorRef) {
+            deps.activeHostShowsCursorRef.current = showsCursor
+          }
           const res = await bridge.startNativeMediaStream({
             streamId: 'main-remote',
             displayId: targetDid,
@@ -301,6 +325,7 @@ export function createHostRpcHandler(deps: HostRpcDeps) {
             codec: payload?.codec || 'h264',
             colorMode: payload?.colorMode || 'normal',
             hdr: Boolean(payload?.hdr),
+            showsCursor,
             captureAudio: true,
             audioOnly: false,
             directMediaWsUrl: typeof payload?.directMediaWsUrl === 'string' ? payload.directMediaWsUrl : undefined,
@@ -313,9 +338,15 @@ export function createHostRpcHandler(deps: HostRpcDeps) {
           break
         }
         case 'system:reconfigure_native_media': {
+          const showsCursor =
+            typeof payload?.showsCursor === 'boolean' ? payload.showsCursor : undefined
+          if (typeof showsCursor === 'boolean' && deps.activeHostShowsCursorRef) {
+            deps.activeHostShowsCursorRef.current = showsCursor
+          }
           const r = await bridge.reconfigureNativeMediaStream?.('main-remote', {
             bitrate: payload?.bitrate ? Number(payload.bitrate) : undefined,
             fps: payload?.fps ? Number(payload.fps) : undefined,
+            ...(typeof showsCursor === 'boolean' ? { showsCursor } : {}),
           })
           reply(true, r || { ok: false })
           break

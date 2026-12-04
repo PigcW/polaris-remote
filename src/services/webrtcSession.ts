@@ -6,7 +6,9 @@ import { SignalingClient } from './signalingClient'
 
 export { isAllowedCandidateLine }
 import {
-  splitWebRtcBinaryFragments,
+  BINARY_MEDIA_FRAG_CHUNK_BYTES,
+  BINARY_MEDIA_FRAG_HEADER_BYTES,
+  splitWebRtcBinaryFragmentsWithFec,
   WebRtcBinaryMediaReassembler,
 } from './nativeMediaTransport'
 
@@ -17,6 +19,20 @@ export const STREAMER_CHANNELS = {
   TEXT: 'TEXT_DATA_CHANNEL',
   STREAMER: 'STREAMER_DATA_CHANNEL',
 } as const
+
+// Kept separate from the five canonical channels advertised to older peers.
+export const MEDIA_VIDEO_CHANNEL = 'MEDIA_VIDEO_CHANNEL'
+
+function minimizeVideoPlayout(ev: RTCTrackEvent) {
+  if (ev.track?.kind !== 'video' || !ev.receiver) return
+  const receiver = ev.receiver as RTCRtpReceiver & { playoutDelayHint?: number; jitterBufferTarget?: number }
+  try {
+    if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = 0
+  } catch { /* optional Chromium hint */ }
+  try {
+    if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = 0
+  } catch { /* optional receiver target */ }
+}
 
 export interface RelayFramePayload {
   dataUrl: string
@@ -178,12 +194,23 @@ export class WebRTCSessionManager {
   private micStream: MediaStream | null = null
   private micAudioCtx: AudioContext | null = null
   private micProcessor: ScriptProcessorNode | null = null
-  private binaryReassembler = new WebRtcBinaryMediaReassembler()
+  private binaryReassembler = new WebRtcBinaryMediaReassembler({ ordered: true })
+  private videoReassembler = new WebRtcBinaryMediaReassembler({ onVideoLoss: () => this.requestMediaKeyframe() })
   private binaryMediaSeq = 0
+  private videoSeq = 0
+  private congestedVideoChannel: RTCDataChannel | null = null
+  private videoDropWaitingKeyframe = false
+  private lastKeyframeBytes = 0
+  private lastKeyframeSentAt = -Infinity
+  private lastKeyframeRequest = -Infinity
+  private keyframeTimer: number | undefined
+  private fecLossRate = 0
   private pendingRemoteIce: Array<{ sessionId?: string; candidate: RTCIceCandidateInit }> = []
   private iceRestartTimer: number | null = null
+  private hostDisconnectTimer: number | null = null
   private iceRestartAttempts = 0
   private iceRestartInFlight = false
+  private isKickedOut = false
   private static readonly MAX_ICE_RESTART_ATTEMPTS = 3
   private iceCredsCache = new Map<
     string,
@@ -206,6 +233,7 @@ export class WebRTCSessionManager {
   public onStats?: (stats: LiveStreamStats) => void
   public onControlMessage?: (msg: Record<string, any>, channelName?: string) => void
   public onConnectionState?: (state: RTCPeerConnectionState) => void
+  public onHostPeerDisconnected?: (sessionId: string, remoteClientId: string, reason: string) => void
   public onIceRestarting?: (attempt: number, maxAttempts: number) => void
   public onSoftBweChange?: (targetMbps: number, reason: string) => void
   public onTransportChange?: (path: TransportPath) => void
@@ -224,6 +252,7 @@ export class WebRTCSessionManager {
     base64?: string
     bytes?: Uint8Array
   }) => void
+  public onLocalKeyframeRequest?: () => void
   public onMicAudioPacket?: (pkt: { base64: string; sampleRate: number }) => void
   public onConnectStage?: (stage: 'signaling' | 'ice_stun' | 'negotiating' | 'first_frame' | 'connected') => void
 
@@ -432,6 +461,7 @@ export class WebRTCSessionManager {
     remoteClientId: string,
     options: { highSpeedTransit?: boolean; allowH265?: boolean; localAbilityMap?: Record<string, any> } = {}
   ) {
+    this.isKickedOut = false
     this.cleanup()
     this.role = 'controller'
     this.sessionId = sessionId
@@ -488,7 +518,10 @@ export class WebRTCSessionManager {
     this.bindDataChannel(pc.createDataChannel(STREAMER_CHANNELS.TEXT, { ordered: true }))
     this.bindDataChannel(pc.createDataChannel(STREAMER_CHANNELS.BINARY, { ordered: true }))
 
+    this.bindDataChannel(pc.createDataChannel(MEDIA_VIDEO_CHANNEL, { ordered: false, maxRetransmits: 0 }))
+
     pc.ontrack = (ev) => {
+      minimizeVideoPlayout(ev)
       if (ev.streams[0] && this.transportPath !== 'relay-tcp') {
         this.onConnectStage?.('first_frame')
         this.onRemoteStream?.(ev.streams[0])
@@ -635,6 +668,7 @@ export class WebRTCSessionManager {
   }
 
   private async triggerIceRestart(pc: RTCPeerConnection, lanOnly: boolean, forceTurnRelay: boolean) {
+    if (this.isKickedOut) return
     if (this.pc !== pc || this.role !== 'controller' || !this.remoteClientId || !this.sessionId) return
     if (this.iceRestartInFlight) return
     if (this.iceRestartAttempts >= WebRTCSessionManager.MAX_ICE_RESTART_ATTEMPTS) {
@@ -740,7 +774,8 @@ export class WebRTCSessionManager {
         frameRate: { ideal: 60, max: 144 },
         width: { ideal: window.screen?.width || 2560 },
         height: { ideal: window.screen?.height || 1440 },
-      },
+        cursor: 'never',
+      } as any,
       audio: false,
     })
     stream.getVideoTracks().forEach((t) => {
@@ -809,6 +844,7 @@ export class WebRTCSessionManager {
     const savedRemoteIce = this.pendingRemoteIce.filter(
       (item) => !item.sessionId || item.sessionId === sessionId
     )
+    this.isKickedOut = false
     this.cleanup()
     this.pendingRemoteIce = savedRemoteIce
     this.role = 'host'
@@ -889,6 +925,61 @@ export class WebRTCSessionManager {
       this.bindDataChannel(ev.channel)
     }
 
+    const clearHostDisconnectTimer = () => {
+      if (this.hostDisconnectTimer !== null) {
+        window.clearTimeout(this.hostDisconnectTimer)
+        this.hostDisconnectTimer = null
+      }
+    }
+
+    const scheduleHostDisconnectCheck = (reason: string, delayMs: number) => {
+      if (this.hostDisconnectTimer !== null || this.transportPath === 'relay-tcp') return
+      this.hostDisconnectTimer = window.setTimeout(() => {
+        this.hostDisconnectTimer = null
+        if (this.pc !== pc || this.sessionId !== sessionId) return
+        if (
+          pc.iceConnectionState === 'disconnected' ||
+          pc.iceConnectionState === 'failed' ||
+          pc.iceConnectionState === 'closed' ||
+          pc.connectionState === 'disconnected' ||
+          pc.connectionState === 'failed' ||
+          pc.connectionState === 'closed'
+        ) {
+          this.onHostPeerDisconnected?.(sessionId, fromClientId, reason)
+        }
+      }, delayMs)
+    }
+
+    pc.oniceconnectionstatechange = () => {
+      if (this.pc !== pc) return
+      if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+        clearHostDisconnectTimer()
+      } else if (pc.iceConnectionState === 'disconnected') {
+        scheduleHostDisconnectCheck('host_ice_disconnected', 6000)
+      } else if (
+        (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed') &&
+        this.transportPath !== 'relay-tcp'
+      ) {
+        clearHostDisconnectTimer()
+        this.onHostPeerDisconnected?.(sessionId, fromClientId, `host_ice_${pc.iceConnectionState}`)
+      }
+    }
+
+    pc.onconnectionstatechange = () => {
+      if (this.pc !== pc) return
+      if (pc.connectionState === 'connected') {
+        clearHostDisconnectTimer()
+      } else if (pc.connectionState === 'disconnected') {
+        scheduleHostDisconnectCheck('host_connection_disconnected', 6000)
+      } else if (
+        (pc.connectionState === 'failed' || pc.connectionState === 'closed') &&
+        this.transportPath !== 'relay-tcp'
+      ) {
+        clearHostDisconnectTimer()
+        this.onHostPeerDisconnected?.(sessionId, fromClientId, `host_connection_${pc.connectionState}`)
+      }
+    }
+
     pc.onicecandidate = (ev) => {
       if (ev.candidate) {
         const init = ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate
@@ -941,6 +1032,7 @@ export class WebRTCSessionManager {
       window.clearTimeout(this.relayFallbackTimer)
       this.relayFallbackTimer = null
     }
+    this.role = side
     this.transportPath = 'relay-tcp'
     this.onTransportChange?.('relay-tcp')
 
@@ -953,6 +1045,7 @@ export class WebRTCSessionManager {
       this.pc = null
     }
     this.channels.clear()
+    this.resetMediaChannels()
 
     if (side === 'controller' && this.remoteClientId && this.sessionId) {
       this.sendChannel(STREAMER_CHANNELS.STREAMER, {
@@ -1086,7 +1179,7 @@ export class WebRTCSessionManager {
     }
     if (!stream) {
       stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: { ideal: 30, max: 60 }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+        video: { frameRate: { ideal: 30, max: 60 }, width: { ideal: 1920 }, height: { ideal: 1080 }, cursor: 'never' } as any,
         audio: false,
       })
     }
@@ -1116,6 +1209,7 @@ export class WebRTCSessionManager {
 
     const remoteStreamPromise = new Promise<MediaStream>((resolve) => {
       receiver.ontrack = (ev) => {
+        minimizeVideoPlayout(ev)
         if (ev.streams[0]) {
           this.onConnectStage?.('first_frame')
           this.onRemoteStream?.(ev.streams[0])
@@ -1281,8 +1375,9 @@ export class WebRTCSessionManager {
     }
   }
 
-  async handleAnswer(sdp: RTCSessionDescriptionInit) {
+  async handleAnswer(sdp: RTCSessionDescriptionInit, sessionId?: string) {
     if (!this.pc) return
+    if (sessionId && this.sessionId && sessionId !== this.sessionId) return
     const lanOnly = this.forceTurnRelay ? false : isLanUrl(this.signaling.getUrl())
     await this.pc.setRemoteDescription(
       new RTCSessionDescription({
@@ -1309,6 +1404,10 @@ export class WebRTCSessionManager {
     } catch {
       // ignore late/duplicate ICE
     }
+  }
+
+  isMediaVideoConnected(): boolean {
+    return this.pc?.connectionState === 'connected' && this.isChannelOpen(MEDIA_VIDEO_CHANNEL)
   }
 
   isChannelOpen(channelName: string): boolean {
@@ -1457,6 +1556,11 @@ export class WebRTCSessionManager {
     return this.sendChannel(STREAMER_CHANNELS.CONTROL, payload)
   }
 
+  setFecLossRate(lossRate: number) {
+    const clean = Number(lossRate)
+    this.fecLossRate = Number.isFinite(clean) ? Math.max(0, Math.min(0.5, clean)) : 0
+  }
+
   sendBinaryMediaFrame(
     packetType: number,
     codecId: number,
@@ -1464,35 +1568,134 @@ export class WebRTCSessionManager {
     bytes: Uint8Array,
     streamId = 'main-remote'
   ): boolean {
-    const ch = this.channels.get(STREAMER_CHANNELS.BINARY) || this.channels.get(STREAMER_CHANNELS.STREAMER)
+    const isVideo = streamId === 'main-remote' && packetType >= 1 && packetType <= 3
+    const media = this.channels.get(MEDIA_VIDEO_CHANNEL)
+    const state = this.pc?.connectionState
+    if (state === 'failed' || state === 'disconnected' || state === 'closed') return false
+    const binary = this.channels.get(STREAMER_CHANNELS.BINARY)
+    const reliable = binary?.readyState === 'open' ? binary : this.channels.get(STREAMER_CHANNELS.STREAMER)
+    const ch = isVideo && media?.readyState === 'open' ? media : reliable
     if (!ch || ch.readyState !== 'open') return false
-    // Preserve keyframes/audio; shed stale delta frames when DataChannel buffer > 2MB
-    if (ch.bufferedAmount > 2 * 1024 * 1024 && packetType === 2) {
-      return true
+
+    // Preserve keyframes/audio. A dropped delta on the video channel consumes its
+    // sequence number so the receiver can discard dependent frames immediately.
+    const seq = ch === media ? ++this.videoSeq : ++this.binaryMediaSeq
+    const now = performance.now()
+    const baseBackpressureBytes = 256 * 1024
+    const maxBufferBytes =
+      now - this.lastKeyframeSentAt < 120
+        ? Math.max(baseBackpressureBytes, Math.min(1024 * 1024, this.lastKeyframeBytes + 128 * 1024))
+        : baseBackpressureBytes
+    if (packetType === 2) {
+      if (ch.bufferedAmount > maxBufferBytes || this.congestedVideoChannel === ch || this.videoDropWaitingKeyframe) {
+        if (ch.bufferedAmount > maxBufferBytes) {
+          this.congestedVideoChannel = ch
+        }
+        this.videoDropWaitingKeyframe = true
+        return true
+      }
+    } else if (packetType === 1 && isVideo) {
+      this.lastKeyframeBytes = bytes.byteLength
+      this.lastKeyframeSentAt = now
+      this.videoDropWaitingKeyframe = false
+      if (this.congestedVideoChannel === ch) {
+        this.congestedVideoChannel = null
+      }
     }
-    const seq = ++this.binaryMediaSeq
-    const chunks = splitWebRtcBinaryFragments(packetType, codecId, timestampMs, bytes, seq)
     try {
-      for (const c of chunks) {
-        ch.send(c as any)
+      const maxMessage = this.pc?.sctp?.maxMessageSize
+      const chunkBytes = maxMessage
+        ? Math.min(BINARY_MEDIA_FRAG_CHUNK_BYTES, maxMessage - BINARY_MEDIA_FRAG_HEADER_BYTES)
+        : BINARY_MEDIA_FRAG_CHUNK_BYTES
+      const chunks = splitWebRtcBinaryFragmentsWithFec(
+        packetType,
+        codecId,
+        timestampMs,
+        bytes,
+        seq,
+        this.fecLossRate,
+        chunkBytes
+      )
+      for (const chunk of chunks) {
+        ch.send(chunk)
       }
       return true
     } catch {
-      return false
+      if (ch.readyState !== 'open') return false
+      if (isVideo) {
+        this.videoDropWaitingKeyframe = true
+        this.requestMediaKeyframe()
+      }
+      return isVideo // never replay a partially sent frame over signaling
     }
-    void streamId
+  }
+
+  requestMediaKeyframe() {
+    if (this.keyframeTimer !== undefined || this.congestedVideoChannel || !this.role) return
+    const delay = 250 - (performance.now() - this.lastKeyframeRequest)
+    if (delay > 0) {
+      this.keyframeTimer = window.setTimeout(() => {
+        this.keyframeTimer = undefined
+        this.requestMediaKeyframe()
+      }, delay)
+      return
+    }
+    this.lastKeyframeRequest = performance.now()
+    if (this.role === 'host') this.onLocalKeyframeRequest?.()
+    else this.sendControl({ type: 'request_keyframe' })
+  }
+
+  private resetMediaChannels() {
+    this.videoReassembler.clear()
+    this.binaryReassembler.clear()
+    this.congestedVideoChannel = null
+    this.videoDropWaitingKeyframe = false
+    this.lastKeyframeBytes = 0
+    this.lastKeyframeSentAt = -Infinity
+    window.clearTimeout(this.keyframeTimer)
+    this.keyframeTimer = undefined
+    this.lastKeyframeRequest = -Infinity
   }
 
   private bindDataChannel(dc: RTCDataChannel) {
     dc.binaryType = 'arraybuffer'
     this.channels.set(dc.label, dc)
+    const isVideo = dc.label === MEDIA_VIDEO_CHANNEL
+    if (isVideo || dc.label === STREAMER_CHANNELS.BINARY || dc.label === STREAMER_CHANNELS.STREAMER) {
+      dc.bufferedAmountLowThreshold = 64 * 1024
+      dc.onbufferedamountlow = () => {
+        if (this.congestedVideoChannel !== dc) return
+        this.congestedVideoChannel = null
+        this.requestMediaKeyframe()
+      }
+      dc.onclose = () => {
+        if (this.channels.get(dc.label) !== dc) return
+        if (this.congestedVideoChannel === dc) this.congestedVideoChannel = null
+        if (isVideo) {
+          this.videoReassembler.clear()
+          if (this.role === 'host') this.requestMediaKeyframe()
+        }
+      }
+    }
+    if (isVideo) {
+      this.videoReassembler.clear()
+      const onOpen = () => {
+        if (this.role === 'host' && this.channels.get(dc.label) === dc) {
+          this.congestedVideoChannel = null
+          this.requestMediaKeyframe()
+        }
+      }
+      dc.onopen = onOpen
+      if (dc.readyState === 'open') onOpen()
+    }
     dc.onmessage = (ev) => {
       if (ev.data instanceof ArrayBuffer || ArrayBuffer.isView(ev.data)) {
         const buf =
           ev.data instanceof ArrayBuffer
             ? ev.data
             : new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength)
-        const assembled = this.binaryReassembler.push(buf)
+        if (this.channels.get(dc.label) !== dc || (isVideo && this.role !== 'controller')) return
+        const assembled = (isVideo ? this.videoReassembler : this.binaryReassembler).push(buf)
         if (assembled) {
           this.onBinaryMediaPacket?.({
             streamId: 'main-remote',
@@ -1501,6 +1704,7 @@ export class WebRTCSessionManager {
         }
         return
       }
+      if (isVideo) return
       try {
         const msg = JSON.parse(String(ev.data))
         if (msg.type === 'transport:switch_relay' && this.role === 'host') {
@@ -1538,6 +1742,33 @@ export class WebRTCSessionManager {
         // ignore invalid payload
       }
     }
+    dc.onclose = () => {
+      if (
+        this.role === 'host' &&
+        dc.label === STREAMER_CHANNELS.CONTROL &&
+        this.transportPath !== 'relay-tcp' &&
+        this.pc &&
+        this.sessionId &&
+        this.remoteClientId &&
+        this.pc.connectionState !== 'connected'
+      ) {
+        const expectedSessionId = this.sessionId
+        const expectedRemoteId = this.remoteClientId
+        const expectedPc = this.pc
+        if (this.hostDisconnectTimer === null) {
+          this.hostDisconnectTimer = window.setTimeout(() => {
+            this.hostDisconnectTimer = null
+            if (
+              this.pc === expectedPc &&
+              this.sessionId === expectedSessionId &&
+              this.pc.connectionState !== 'connected'
+            ) {
+              this.onHostPeerDisconnected?.(expectedSessionId, expectedRemoteId, 'host_channel_closed')
+            }
+          }, 3000)
+        }
+      }
+    }
   }
 
   private startStatsPolling(pc: RTCPeerConnection) {
@@ -1559,18 +1790,11 @@ export class WebRTCSessionManager {
         let codec = 'H.264/VP8 WebRTC'
         let packetsLost = 0
         let packetsReceived = 0
-        let activeLocalId = ''
-        let activeRemoteId = ''
-        const localCandidates = new Map<string, { address: string; candidateType?: string }>()
-        const remoteCandidates = new Map<string, { address: string; candidateType?: string }>()
+        let selectedPairId = ''
+        let nominatedPairId = ''
 
         report.forEach((stat: any) => {
-          if (stat.type === 'local-candidate' && stat.id && stat.address) {
-            localCandidates.set(stat.id, { address: stat.address, candidateType: stat.candidateType })
-          }
-          if (stat.type === 'remote-candidate' && stat.id && stat.address) {
-            remoteCandidates.set(stat.id, { address: stat.address, candidateType: stat.candidateType })
-          }
+          if (stat.type === 'transport' && stat.selectedCandidatePairId) selectedPairId = stat.selectedCandidatePairId
           if (stat.type === 'inbound-rtp' && stat.kind === 'video') {
             if (typeof stat.framesPerSecond === 'number') fps = Math.round(stat.framesPerSecond)
             if (typeof stat.jitter === 'number') jitterMs = Number((stat.jitter * 1000).toFixed(1))
@@ -1588,13 +1812,7 @@ export class WebRTCSessionManager {
               this.lastTs = now
             }
           }
-          if (stat.type === 'candidate-pair' && (stat.nominated || stat.state === 'succeeded')) {
-            if (typeof stat.currentRoundTripTime === 'number') {
-              rttMs = Math.max(1, Math.round(stat.currentRoundTripTime * 1000))
-            }
-            if (stat.localCandidateId) activeLocalId = stat.localCandidateId
-            if (stat.remoteCandidateId) activeRemoteId = stat.remoteCandidateId
-          }
+          if (stat.type === 'candidate-pair' && stat.nominated && stat.state === 'succeeded') nominatedPairId = stat.id
           if (stat.type === 'codec' && typeof stat.mimeType === 'string' && stat.mimeType.includes('video')) {
             codec = stat.mimeType.replace('video/', '').toUpperCase()
           }
@@ -1608,8 +1826,13 @@ export class WebRTCSessionManager {
         const totalDelta = deltaRecv + deltaLost
         const deltaLossRate = totalDelta > 0 ? deltaLost / totalDelta : 0
 
-        const lCand = localCandidates.get(activeLocalId)
-        const rCand = remoteCandidates.get(activeRemoteId)
+        const pair = report.get(selectedPairId || nominatedPairId)
+        const lCand = pair && report.get(pair.localCandidateId)
+        const rCand = pair && report.get(pair.remoteCandidateId)
+        const iceRttMs = typeof pair?.currentRoundTripTime === 'number'
+          ? Math.round(pair.currentRoundTripTime * 1000)
+          : undefined
+        if (iceRttMs !== undefined) rttMs = iceRttMs
         const isTurnPair =
           this.transportPath === 'relay-turn' ||
           lCand?.candidateType === 'relay' ||
@@ -1660,6 +1883,8 @@ export class WebRTCSessionManager {
           packetsLost,
           routeLabel,
           transportPath: effectivePath,
+          iceProtocol: lCand?.protocol,
+          iceRttMs,
           activeChannels: openCh.length > 0 ? openCh : Object.values(STREAMER_CHANNELS),
           negotiatedAbilities: this.negotiatedAbilities,
         })
@@ -1726,11 +1951,32 @@ export class WebRTCSessionManager {
     }
   }
 
+  markKickedOut() {
+    this.isKickedOut = true
+    if (this.iceRestartTimer !== null) {
+      window.clearTimeout(this.iceRestartTimer)
+      this.iceRestartTimer = null
+    }
+    if (this.hostDisconnectTimer !== null) {
+      window.clearTimeout(this.hostDisconnectTimer)
+      this.hostDisconnectTimer = null
+    }
+    if (this.relayFallbackTimer !== null) {
+      window.clearTimeout(this.relayFallbackTimer)
+      this.relayFallbackTimer = null
+    }
+    this.cleanup()
+  }
+
   cleanup() {
     this.stopControllerMicCapture()
     if (this.iceRestartTimer !== null) {
       window.clearTimeout(this.iceRestartTimer)
       this.iceRestartTimer = null
+    }
+    if (this.hostDisconnectTimer !== null) {
+      window.clearTimeout(this.hostDisconnectTimer)
+      this.hostDisconnectTimer = null
     }
     this.iceRestartAttempts = 0
     this.iceRestartInFlight = false
@@ -1759,6 +2005,7 @@ export class WebRTCSessionManager {
       }
     }
     this.channels.clear()
+    this.resetMediaChannels()
     if (this.pc) {
       this.pc.close()
       this.pc = null
@@ -1767,7 +2014,6 @@ export class WebRTCSessionManager {
       this.localStream.getTracks().forEach((t) => t.stop())
       this.localStream = null
     }
-    this.binaryReassembler.clear()
     this.pendingRemoteIce = []
     this.remoteClientId = null
     this.sessionId = null

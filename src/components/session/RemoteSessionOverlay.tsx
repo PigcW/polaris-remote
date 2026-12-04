@@ -21,11 +21,14 @@ export const RemoteSessionOverlay: React.FC<{ standaloneMode?: boolean; pipMode?
 }) => {
   const {
     activeSession,
+    openSessions,
     devices,
     settings,
     startSession,
+    switchActiveSession,
     updateSession,
     closeSession,
+    closeSessionById,
     liveMediaStream,
     sendControlInput,
     switchRemoteDisplay,
@@ -390,9 +393,15 @@ export const RemoteSessionOverlay: React.FC<{ standaloneMode?: boolean; pipMode?
   }
 
   const isSmallWindow = !pipMode && activeSession.windowMode === 'small'
-  const showTopTabBar = !isSmallWindow && !pipMode && !activeSession.fullscreen
+  const showTopTabBar =
+    !isSmallWindow && !pipMode && !activeSession.toolbarHidden && (!activeSession.fullscreen || openSessions.length > 1)
+  const openDeviceIds = new Set(openSessions.map((s) => s.deviceId))
   const switchableDevices = devices.filter(
-    (d) => d.id !== device.id && d.status === 'online' && !(d.isLivePeer && d.allowSameAccountControl === false)
+    (d) =>
+      d.id !== device.id &&
+      !openDeviceIds.has(d.id) &&
+      d.status === 'online' &&
+      !(d.isLivePeer && d.allowSameAccountControl === false)
   )
 
   const startSmallWindowDrag = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -507,18 +516,55 @@ export const RemoteSessionOverlay: React.FC<{ standaloneMode?: boolean; pipMode?
           }`}
         >
           <div className="er-no-drag flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-            <div className="flex max-w-[200px] shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#151D2C] px-2.5 py-1 text-[#F8FAFC]">
-              <span className="h-2 w-2 shrink-0 rounded-full bg-[#10B981]" />
-              <span className="truncate font-semibold">{device.name}</span>
-              <span className="font-metric text-[10px] text-[#64748B]">{device.latencyMs || 11}ms</span>
-              <button
-                onClick={() => setConfirmClose(true)}
-                title="断开当前设备会话"
-                className="ml-0.5 rounded p-0.5 text-[#64748B] transition hover:bg-white/[0.08] hover:text-[#EF4444]"
-              >
-                <X className="h-3 w-3" />
-              </button>
-            </div>
+            {(openSessions.length > 0 ? openSessions : [activeSession]).map((sess) => {
+              const isActiveTab = sess.sessionId === activeSession.sessionId
+              const tabDev = devices.find((d) => d.id === sess.deviceId)
+              const tabLatency = tabDev?.latencyMs || device.latencyMs || 11
+              if (isActiveTab) {
+                return (
+                  <div
+                    key={sess.sessionId}
+                    className="flex max-w-[200px] shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.14] bg-[#151D2C] px-2.5 py-1 text-[#F8FAFC]"
+                  >
+                    <span className="h-2 w-2 shrink-0 rounded-full bg-[#10B981]" />
+                    <span className="truncate font-semibold">{sess.deviceName || device.name}</span>
+                    <span className="font-metric text-[10px] text-[#64748B]">{tabLatency}ms</span>
+                    <button
+                      onClick={() => setConfirmClose(true)}
+                      title="断开当前设备会话"
+                      className="ml-0.5 rounded p-0.5 text-[#64748B] transition hover:bg-white/[0.08] hover:text-[#EF4444]"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                )
+              }
+              return (
+                <div
+                  key={sess.sessionId}
+                  className="group flex max-w-[180px] shrink-0 items-center rounded-lg border border-[#10B981]/30 bg-[#132234]/85 transition hover:border-[#10B981]/60 hover:bg-[#192D44]"
+                >
+                  <button
+                    onClick={() => switchActiveSession(sess.sessionId)}
+                    title={`秒切到已连接标签页「${sess.deviceName}」`}
+                    className="flex min-w-0 flex-1 items-center gap-1.5 px-2.5 py-1 text-[#CBD5E1] hover:text-[#F8FAFC]"
+                  >
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#34D399]" />
+                    <span className="truncate font-medium">{sess.deviceName}</span>
+                  </button>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      closeSessionById(sess.sessionId)
+                    }}
+                    title={`断开「${sess.deviceName}」`}
+                    className="mr-1 rounded p-0.5 text-[#64748B] transition hover:bg-white/[0.08] hover:text-[#EF4444]"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              )
+            })}
 
             {switchableDevices.slice(0, 4).map((peer) => (
               <div
@@ -527,7 +573,7 @@ export const RemoteSessionOverlay: React.FC<{ standaloneMode?: boolean; pipMode?
               >
                 <button
                   onClick={() => startSession(peer, { mode: 'control' })}
-                  title={`切换到「${peer.name}」`}
+                  title={`并行打开「${peer.name}」`}
                   className="flex max-w-[140px] items-center gap-1.5 px-2.5 py-1 text-[#94A3B8] hover:text-[#F8FAFC]"
                 >
                   <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#60A5FA]" />

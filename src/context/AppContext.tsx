@@ -32,7 +32,11 @@ import {
   INITIAL_REMOTE_FILES,
 } from '../data/mockData'
 import { NativeDisplayMode, PrivacyPermissionsReport } from '../types/native'
-import { MediaPacketPayload, NativeAudioPlayer } from '../services/nativeMediaDecoder'
+import {
+  detectPreferredNativeCodec,
+  MediaPacketPayload,
+  NativeAudioPlayer,
+} from '../services/nativeMediaDecoder'
 import { NativeMediaTransportClient } from '../services/nativeMediaTransport'
 import { RemotePeerSummary, SignalingClient } from '../services/signalingClient'
 import { RelayFramePayload, STREAMER_CHANNELS, WebRTCSessionManager } from '../services/webrtcSession'
@@ -42,6 +46,11 @@ import {
   LEGACY_NODE_URL_SETS,
 } from '../../shared/endpoints.mjs'
 import { toRtcIceServers } from '../../shared/customRelayParser.mjs'
+import {
+  computeMobileControllerDisplaySpec,
+  isMobileViewport,
+  pickClosestDisplayMode,
+} from '../../shared/mobileResolution.mjs'
 import { API_PATHS, RPC_ACTIONS } from '../../shared/protocol.mjs'
 import {
   canTransitionTransferStatus,
@@ -50,6 +59,7 @@ import {
   TRANSFER_TERMINAL_STATES,
   type RemoteSessionState,
 } from '../../shared/stateMachines.mjs'
+import { ControllerSessionPool } from '../../shared/sessionPool.mjs'
 import { wakeOnLanDevice as apiWakeOnLanDevice } from '../services/apiClient'
 import { createHostRpcHandler, createLocalActionHandler } from './hostRpcHandler'
 import { useAuthController } from './useAuthController'
@@ -58,6 +68,34 @@ import {
   useSecondScreenController,
 } from './useSecondScreenController'
 import { toElectronAccelerator } from '../utils/shortcutMatcher'
+
+interface ControllerSlotRuntime {
+  rtc: WebRTCSessionManager
+  nativeMediaTransport: NativeMediaTransportClient | null
+  liveMediaStream: MediaStream | null
+  relayFrame: RelayFramePayload | null
+  liveStats: LiveStreamStats | null
+  connectionState: 'connecting' | 'connected' | 'disconnected' | 'failed'
+  connectStage: ConnectStage
+  connectStartedAt: number | null
+  reconnectOverlay: { active: boolean; attempt: number; maxAttempts: number; message: string } | null
+  remoteCursor: RemoteCursorShape | null
+  remoteControlUntrusted: boolean
+  remoteCaptureUntrusted: boolean
+  remoteDisplayModes: NativeDisplayMode[]
+  virtualDisplayId: number | null
+  receivedNativeRoute: MediaPacketPayload['route'] | null
+  pendingSession: { sessionId: string; remoteClientId: string } | null
+}
+
+function shouldCaptureHostCursor(
+  sess: Pick<RemoteSessionConfig, 'mode' | 'mouseMode' | 'gameMouseMode'> | null | undefined
+): boolean {
+  if (!sess) return false
+  if (sess.mode === 'view') return true
+  if (sess.mouseMode === 'controlled' || sess.gameMouseMode) return true
+  return false
+}
 
 export interface StandaloneDesktopTarget {
   deviceId?: string
@@ -118,6 +156,7 @@ interface AppContextValue {
   relayFrame: RelayFramePayload | null
   liveStats: LiveStreamStats | null
   connectionState: 'connecting' | 'connected' | 'disconnected' | 'failed'
+  reconnectOverlay: { active: boolean; attempt: number; maxAttempts: number; message: string } | null
   reconnectActiveSession: () => void
   remoteCursor: RemoteCursorShape | null
   toggleNativeMediaEngine: (
@@ -140,6 +179,8 @@ interface AppContextValue {
     quality?: VideoQuality
     followHost?: boolean
     switchHostDisplay?: boolean
+    useMobileVirtualDisplay?: boolean
+    hiDPI?: boolean
   }) => Promise<void>
   switchTransportMode: (highSpeedTransit: boolean) => void
   toggleHostPrivacyScreen: (
@@ -244,13 +285,16 @@ interface AppContextValue {
   flipSecondScreenOrientation: () => Promise<void>
   setSecondScreenScaleMode: (mode: SecondScreenScaleMode) => Promise<void>
   activeSession: RemoteSessionConfig | null
+  openSessions: RemoteSessionConfig[]
   startSession: (
     device: Device,
     options?: { mode?: 'control' | 'view'; launchAppId?: string; launchAppName?: string; isPartnerAssist?: boolean }
   ) => void
   connectByAssistCode: (codeId: string, assistCode: string, remark?: string) => boolean
+  switchActiveSession: (sessionId: string) => void
   updateSession: (patch: Partial<RemoteSessionConfig>) => void
   closeSession: () => void
+  closeSessionById: (sessionId: string) => void
   minimizeSession: () => void
   restoreSession: () => void
   renameDevice: (deviceId: string, newName: string) => void
@@ -348,16 +392,33 @@ function uint8ToBase64(bytes: Uint8Array): string {
   return btoa(bin)
 }
 
+function detectMobileController(): boolean {
+  if (typeof window === 'undefined') return false
+  const vw = Number(window.visualViewport?.width || window.innerWidth || 0)
+  const vh = Number(window.visualViewport?.height || window.innerHeight || 0)
+  const coarse = Boolean(window.matchMedia?.('(pointer: coarse)')?.matches)
+  return isMobileViewport(vw, vh, coarse)
+}
+
 function getPhysicalCaptureSize(fallbackW = 3840, fallbackH = 2160): { width: number; height: number } {
   if (typeof window === 'undefined') return { width: fallbackW, height: fallbackH }
   const dpr = Math.max(1, Number(window.devicePixelRatio || 1))
-  const lw = Number(window.screen?.width || 1920)
-  const lh = Number(window.screen?.height || 1080)
-  const physW = Math.min(3840, Math.round(lw * dpr))
-  const physH = Math.min(2400, Math.round(lh * dpr))
+  const coarse = Boolean(window.matchMedia?.('(pointer: coarse)')?.matches)
+  const vvW = Number(window.visualViewport?.width || window.innerWidth || 0)
+  const vvH = Number(window.visualViewport?.height || window.innerHeight || 0)
+  const mobile = isMobileViewport(vvW, vvH, coarse)
+  const lw = mobile && vvW > 0 ? vvW : Number(window.screen?.width || vvW || 1920)
+  const lh = mobile && vvH > 0 ? vvH : Number(window.screen?.height || vvH || 1080)
+  const spec = computeMobileControllerDisplaySpec({
+    cssWidth: lw,
+    cssHeight: lh,
+    dpr,
+    hiDPI: true,
+    coarsePointer: coarse,
+  })
   return {
-    width: physW > 0 ? physW : fallbackW,
-    height: physH > 0 ? physH : fallbackH,
+    width: spec.pixelWidth > 0 ? spec.pixelWidth : fallbackW,
+    height: spec.pixelHeight > 0 ? spec.pixelHeight : fallbackH,
   }
 }
 
@@ -523,6 +584,7 @@ export const AppProvider: React.FC<{
     codec: 'jpeg',
   })
   const [activeSession, setActiveSession] = useState<RemoteSessionConfig | null>(null)
+  const [openSessions, setOpenSessions] = useState<RemoteSessionConfig[]>([])
   const [controlledSessions, setControlledSessions] = useState<ControlledSessionBannerState[]>([])
   const activeControlledSession = controlledSessions[0] ?? null
   const [connectStage, setConnectStage] = useState<ConnectStage>('signaling')
@@ -596,17 +658,40 @@ export const AppProvider: React.FC<{
   const [rttHistory, setRttHistory] = useState<number[]>([])
   const [lanIps, setLanIps] = useState<string[]>([])
   const [connectionState, setConnectionState] = useState<'connecting' | 'connected' | 'disconnected' | 'failed'>('connecting')
+  const [reconnectOverlay, setReconnectOverlay] = useState<{
+    active: boolean
+    attempt: number
+    maxAttempts: number
+    message: string
+  } | null>(null)
   const [remoteCursor, setRemoteCursor] = useState<RemoteCursorShape | null>(null)
   const [toasts, setToasts] = useState<ToastItem[]>([])
 
   const signalingRef = useRef<SignalingClient | null>(null)
   const rtcRef = useRef<WebRTCSessionManager | null>(null)
+  const hostRtcRef = useRef<WebRTCSessionManager | null>(null)
+  const sessionPoolRef = useRef<ControllerSessionPool<RemoteSessionConfig, ControllerSlotRuntime>>(
+    new ControllerSessionPool<RemoteSessionConfig, ControllerSlotRuntime>({ maxSessions: 6 })
+  )
+  const handleIncomingControlRef = useRef<(msg: any, peerClientId?: string) => void>(() => {})
   const pendingControllerSessionRef = useRef<{
     sessionId: string
     remoteClientId: string
   } | null>(null)
   const lastUntrustedNotifyRef = useRef<number>(0)
   const activeHostPeerIdRef = useRef<string | null>(null)
+  const activeHostSessionIdRef = useRef<string | null>(null)
+  const hostSessionPolicyRef = useRef<{
+    autoLockOnDisconnect: boolean
+    privacyActive: boolean
+    mutedByRemote: boolean
+    virtualDisplayIds: number[]
+  }>({
+    autoLockOnDisconnect: false,
+    privacyActive: false,
+    mutedByRemote: false,
+    virtualDisplayIds: [],
+  })
   const sessionFsmRef = useRef(createRemoteSessionStateMachine())
   const authFsmHandlersRef = useRef<{
     markAuthExpired: (reason?: string) => void
@@ -618,6 +703,7 @@ export const AppProvider: React.FC<{
   const activeHostDisplayIndexRef = useRef<number>(0)
   const activeHostNativeStreamIdRef = useRef<string | null>(null)
   const activeHostAudioStreamIdRef = useRef<string | null>(null)
+  const activeHostShowsCursorRef = useRef<boolean>(false)
   const cursorPollTimerRef = useRef<number | null>(null)
   const transferControlMapRef = useRef<Map<string, TransferTask['status']>>(new Map())
   const clipboardPullSeenRef = useRef<Set<string>>(new Set())
@@ -656,8 +742,6 @@ export const AppProvider: React.FC<{
   const startSecondScreenFallbackRef = useRef<
     ((token: string, virtualDisplayId: number, width: number, height: number, fps: number) => Promise<void>) | null
   >(null)
-  const mediaPacketListenersRef = useRef<Set<(pkt: MediaPacketPayload) => void>>(new Set())
-  const nativeMediaTransportRef = useRef<NativeMediaTransportClient | null>(null)
   const termOwnerMapRef = useRef<Map<string, string>>(new Map())
   const chromeOwnerClientIdRef = useRef<string | null>(null)
   const portOwnerMapRef = useRef<Map<string, string>>(new Map())
@@ -776,12 +860,7 @@ export const AppProvider: React.FC<{
   }, [controlledSessions])
 
   const upsertControlledSession = useCallback((entry: ControlledSessionBannerState) => {
-    setControlledSessions((prev) => {
-      const filtered = prev.filter(
-        (s) => s.sessionId !== entry.sessionId && s.fromClientId !== entry.fromClientId
-      )
-      return [entry, ...filtered]
-    })
+    setControlledSessions([entry])
   }, [])
 
   const removeControlledSession = useCallback((sessionId?: string) => {
@@ -789,6 +868,75 @@ export const AppProvider: React.FC<{
       sessionId ? prev.filter((s) => s.sessionId !== sessionId) : []
     )
   }, [])
+
+  const teardownHostSession = useCallback(
+    (
+      reason:
+        | 'remote_close'
+        | 'peer_disconnect'
+        | 'host_ice_disconnected'
+        | 'local_disconnect'
+        | 'takeover_handoff',
+      opts?: { lockHost?: boolean; expectedSessionId?: string }
+    ) => {
+      const currentSid = activeHostSessionIdRef.current
+      if (opts?.expectedSessionId && currentSid && opts.expectedSessionId !== currentSid) {
+        return false
+      }
+      if (cursorPollTimerRef.current !== null) {
+        window.clearInterval(cursorPollTimerRef.current)
+        cursorPollTimerRef.current = null
+      }
+      lastCursorHashRef.current = ''
+      activeHostShowsCursorRef.current = false
+      if (activeHostNativeStreamIdRef.current) {
+        window.easyRemoteNative
+          ?.stopNativeMediaStream?.(activeHostNativeStreamIdRef.current)
+          .catch(() => {})
+        activeHostNativeStreamIdRef.current = null
+      }
+      if (activeHostAudioStreamIdRef.current) {
+        window.easyRemoteNative
+          ?.stopNativeMediaStream?.(activeHostAudioStreamIdRef.current)
+          .catch(() => {})
+        activeHostAudioStreamIdRef.current = null
+      }
+      hostRtcRef.current?.setHostVideoPaused(false)
+      hostRtcRef.current?.cleanup()
+      window.easyRemoteNative?.injectInput?.({ type: 'release_all_mouse' }).catch(() => {})
+      activeHostSessionIdRef.current = null
+      activeHostPeerIdRef.current = null
+
+      if (reason === 'takeover_handoff') {
+        removeControlledSession()
+        return true
+      }
+
+      removeControlledSession(opts?.expectedSessionId)
+      const policy = hostSessionPolicyRef.current
+      hostSessionPolicyRef.current = {
+        autoLockOnDisconnect: false,
+        privacyActive: false,
+        mutedByRemote: false,
+        virtualDisplayIds: [],
+      }
+
+      window.easyRemoteNative?.setPrivacyScreen?.({ mode: 'off' }).catch(() => {})
+      if (policy.mutedByRemote || reason !== 'local_disconnect') {
+        window.easyRemoteNative?.setSystemMute?.(false).catch(() => {})
+      }
+      for (const vdId of policy.virtualDisplayIds) {
+        if (vdId) {
+          window.easyRemoteNative?.removeVirtualDisplay?.(vdId).catch(() => {})
+        }
+      }
+      if (Boolean(opts?.lockHost) || policy.autoLockOnDisconnect) {
+        window.easyRemoteNative?.lockScreen?.().catch(() => {})
+      }
+      return true
+    },
+    [removeControlledSession]
+  )
 
   const updatePasteFileTransfer = useCallback((next: PasteFileTransferState | null) => {
     if (pasteDismissTimerRef.current !== null) {
@@ -829,6 +977,21 @@ export const AppProvider: React.FC<{
     []
   )
 
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id))
+  }, [])
+
+  const pushToast = useCallback(
+    (type: ToastItem['type'], message: string) => {
+      const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+      setToasts((prev) => [...prev.slice(-3), { id, type, message }])
+      setTimeout(() => {
+        dismissToast(id)
+      }, 3400)
+    },
+    [dismissToast]
+  )
+
   const closeSessionFsm = useCallback((reason: string) => {
     const fsm = sessionFsmRef.current
     if (fsm.getState() === REMOTE_SESSION_STATES.IDLE) return
@@ -840,19 +1003,391 @@ export const AppProvider: React.FC<{
     }
   }, [])
 
-  const closeDirectMediaTransport = useCallback(() => {
-    if (nativeMediaTransportRef.current) {
-      nativeMediaTransportRef.current.close()
+  const fallbackIceEndpointRef = useRef<{ httpBase: string; relayTok: string; accTok: string } | null>(null)
+  const nativeMediaTransportRef = useRef<NativeMediaTransportClient | null>(null)
+  const mediaPacketListenersRef = useRef<Set<(pkt: MediaPacketPayload) => void>>(new Set())
+
+  const syncActiveSlotToUi = useCallback(() => {
+    const pool = sessionPoolRef.current
+    const activeSlot = pool.getActive()
+    setOpenSessions(pool.list().map((item) => item.session))
+    const activeSess = activeSlot?.session || null
+    activeSessionRef.current = activeSess
+    setActiveSession(activeSess)
+    rtcRef.current = activeSlot?.runtime.rtc || null
+    nativeMediaTransportRef.current = activeSlot?.runtime.nativeMediaTransport || null
+    activeVirtualDisplayIdRef.current = activeSlot?.runtime.virtualDisplayId ?? null
+    pendingControllerSessionRef.current = activeSlot?.runtime.pendingSession ?? null
+    setLiveMediaStream(activeSlot?.runtime.liveMediaStream ?? null)
+    setRelayFrame(activeSlot?.runtime.relayFrame ?? null)
+    setLiveStats(activeSlot?.runtime.liveStats ?? null)
+    setConnectionState(activeSlot?.runtime.connectionState ?? 'connecting')
+    setConnectStage(activeSlot?.runtime.connectStage ?? 'signaling')
+    setConnectStartedAt(activeSlot?.runtime.connectStartedAt ?? null)
+    setReconnectOverlay(activeSlot?.runtime.reconnectOverlay ?? null)
+    setRemoteCursor(activeSlot?.runtime.remoteCursor ?? null)
+    setRemoteControlUntrusted(activeSlot?.runtime.remoteControlUntrusted ?? false)
+    setRemoteCaptureUntrusted(activeSlot?.runtime.remoteCaptureUntrusted ?? false)
+    setRemoteDisplayModes(activeSlot?.runtime.remoteDisplayModes ?? [])
+  }, [])
+
+  const updateControllerSlotSession = useCallback(
+    (
+      sessionId: string | null | undefined,
+      updater: ((prev: RemoteSessionConfig) => RemoteSessionConfig) | Partial<RemoteSessionConfig>
+    ) => {
+      if (!sessionId) return null
+      const pool = sessionPoolRef.current
+      const updated = pool.updateSession(sessionId, updater)
+      if (!updated) return null
+      setOpenSessions(pool.list().map((item) => item.session))
+      if (pool.activeSessionId === sessionId) {
+        activeSessionRef.current = updated.session
+        setActiveSession(updated.session)
+      }
+      return updated.session
+    },
+    []
+  )
+
+  const closeDirectMediaTransport = useCallback((sessionId?: string) => {
+    const pool = sessionPoolRef.current
+    const targetSlot = sessionId ? pool.get(sessionId) : pool.getActive()
+    if (targetSlot?.runtime.nativeMediaTransport) {
+      targetSlot.runtime.nativeMediaTransport.close()
+      targetSlot.runtime.nativeMediaTransport = null
+    }
+    if (targetSlot) {
+      targetSlot.runtime.receivedNativeRoute = null
+    }
+    if (!sessionId || pool.activeSessionId === sessionId) {
+      if (nativeMediaTransportRef.current && nativeMediaTransportRef.current !== targetSlot?.runtime.nativeMediaTransport) {
+        nativeMediaTransportRef.current.close()
+      }
       nativeMediaTransportRef.current = null
     }
   }, [])
 
+  const deliverNativePacket = useCallback(
+    (pkt: MediaPacketPayload, route: NonNullable<MediaPacketPayload['route']>, targetSessionId?: string) => {
+      const pool = sessionPoolRef.current
+      const slot = (targetSessionId ? pool.get(targetSessionId) : null) || pool.getActive()
+      const sid = slot?.sessionId || activeSessionRef.current?.sessionId
+      if (!sid) return
+      const isActive = !slot || pool.activeSessionId === sid
+      pkt.route = route
+
+      if (pkt.packetType !== 4) {
+        const slotRtc = slot?.runtime.rtc || rtcRef.current
+        const lastRoute = slot?.runtime.receivedNativeRoute ?? null
+        if (
+          lastRoute === 'rtc' &&
+          route === 'signaling' &&
+          (slotRtc?.isMediaVideoConnected() || slotRtc?.isChannelOpen(STREAMER_CHANNELS.BINARY))
+        ) {
+          // Drop late signaling relay delta frames after P2P DataChannel upgrade
+          return
+        }
+        if (lastRoute !== route) {
+          // Each transport route must begin on an independently decodable IDR keyframe.
+          if (pkt.packetType === 2) {
+            slotRtc?.requestMediaKeyframe()
+            return
+          }
+          if (slot) {
+            slot.runtime.receivedNativeRoute = route
+            slot.runtime.connectionState = 'connected'
+            slot.runtime.reconnectOverlay = null
+            slot.runtime.connectStage = 'connected'
+          }
+          if (isActive) {
+            setConnectionState('connected')
+            setReconnectOverlay(null)
+            setConnectStage('connected')
+            const fsmState =
+              route === 'rtc'
+                ? slotRtc?.getTransportPath() === 'relay-turn'
+                  ? REMOTE_SESSION_STATES.STREAMING_TURN
+                  : REMOTE_SESSION_STATES.STREAMING_P2P
+                : REMOTE_SESSION_STATES.STREAMING_WS
+            transitionSessionFsm(fsmState, { source: route, sessionId: sid })
+          }
+        }
+      }
+
+      if (isActive) {
+        for (const fn of mediaPacketListenersRef.current) fn(pkt)
+      }
+    },
+    [transitionSessionFsm]
+  )
+
+  const createControllerSlotRuntime = useCallback(
+    (sessionId: string, config: RemoteSessionConfig): ControllerSlotRuntime => {
+      const client = signalingRef.current
+      if (!client) {
+        throw new Error('SignalingClient is not initialized')
+      }
+      const slotRtc = new WebRTCSessionManager(client)
+      if (preferredStunUrlsRef.current.length > 0) {
+        slotRtc.setPreferredStunServers(preferredStunUrlsRef.current)
+      }
+      const curSettings = settingsRef.current
+      slotRtc.setCustomRelayServers(
+        toRtcIceServers(curSettings.customRelayServers || []),
+        curSettings.preferCustomRelayFirst !== false
+      )
+      if (fallbackIceEndpointRef.current) {
+        const fb = fallbackIceEndpointRef.current
+        slotRtc.setFallbackIceEndpoint(fb.httpBase, fb.relayTok, fb.accTok)
+      }
+      const q = config.quality || 'hd'
+      const tierCap = q === 'original' ? 25 : q === 'speed' ? 6 : 16
+      const locked = Boolean(config.customBitrateEnabled)
+      slotRtc.setSoftBweConfig({
+        enabled: !locked,
+        maxMbps: locked ? config.customBitrateMbps || tierCap : tierCap,
+      })
+
+      const runtime: ControllerSlotRuntime = {
+        rtc: slotRtc,
+        nativeMediaTransport: null,
+        liveMediaStream: null,
+        relayFrame: null,
+        liveStats: null,
+        connectionState: 'connecting',
+        connectStage: 'signaling',
+        connectStartedAt: Date.now(),
+        reconnectOverlay: null,
+        remoteCursor: null,
+        remoteControlUntrusted: false,
+        remoteCaptureUntrusted: false,
+        remoteDisplayModes: [],
+        virtualDisplayId: null,
+        receivedNativeRoute: null,
+        pendingSession: null,
+      }
+
+      const isSlotActive = () => sessionPoolRef.current.activeSessionId === sessionId
+
+      slotRtc.onRemoteStream = (stream) => {
+        runtime.liveMediaStream = stream
+        runtime.connectionState = 'connected'
+        runtime.reconnectOverlay = null
+        runtime.connectStage = 'first_frame'
+        if (!isSlotActive()) return
+        setLiveMediaStream(stream)
+        setConnectionState('connected')
+        setReconnectOverlay(null)
+        setConnectStage('first_frame')
+        transitionSessionFsm(
+          activeSessionRef.current?.highSpeedTransit
+            ? REMOTE_SESSION_STATES.STREAMING_TURN
+            : REMOTE_SESSION_STATES.STREAMING_P2P,
+          { source: 'webrtc_stream', sessionId }
+        )
+      }
+      slotRtc.onRelayFrame = (frame) => {
+        runtime.relayFrame = frame
+        runtime.connectionState = 'connected'
+        runtime.reconnectOverlay = null
+        runtime.connectStage = 'connected'
+        if (!isSlotActive()) return
+        setRelayFrame(frame)
+        setConnectionState('connected')
+        setReconnectOverlay(null)
+        setConnectStage('connected')
+        transitionSessionFsm(REMOTE_SESSION_STATES.STREAMING_WS, { source: 'relay_frame', sessionId })
+      }
+      slotRtc.onStats = (stats) => {
+        runtime.liveStats = stats
+        if (isSlotActive()) setLiveStats(stats)
+      }
+      slotRtc.onConnectStage = (stage) => {
+        runtime.connectStage = stage
+        if (isSlotActive()) setConnectStage(stage)
+      }
+      slotRtc.onConnectionState = (st) => {
+        if (st === 'connected') {
+          runtime.connectionState = 'connected'
+          runtime.reconnectOverlay = null
+          if (isSlotActive()) {
+            setConnectionState('connected')
+            setReconnectOverlay(null)
+          }
+        } else if (st === 'failed') {
+          runtime.connectionState = 'failed'
+          runtime.reconnectOverlay = {
+            active: true,
+            attempt: 3,
+            maxAttempts: 3,
+            message: 'P2P 连接中断，可点击下方按钮立即切换中继加速或断开',
+          }
+          if (isSlotActive()) {
+            setConnectionState('failed')
+            setReconnectOverlay(runtime.reconnectOverlay)
+            transitionSessionFsm(REMOTE_SESSION_STATES.RECONNECTING, { reason: 'ice_failed', sessionId })
+          }
+        } else if (st === 'disconnected') {
+          runtime.connectionState = 'disconnected'
+          runtime.reconnectOverlay = {
+            active: true,
+            attempt: 1,
+            maxAttempts: 3,
+            message: '网络波动，正在尝试无感重连...',
+          }
+          if (isSlotActive()) {
+            setConnectionState('disconnected')
+            setReconnectOverlay(runtime.reconnectOverlay)
+            transitionSessionFsm(REMOTE_SESSION_STATES.RECONNECTING, { reason: 'ice_disconnected', sessionId })
+          }
+        } else if (st === 'connecting' || st === 'new') {
+          runtime.connectionState = 'connecting'
+          if (isSlotActive()) setConnectionState('connecting')
+        }
+      }
+      slotRtc.onIceRestarting = (attempt, maxAttempts) => {
+        runtime.connectionState = 'connecting'
+        runtime.reconnectOverlay = {
+          active: true,
+          attempt,
+          maxAttempts,
+          message: `网络波动，正在无感重连（第 ${attempt}/${maxAttempts} 次）...`,
+        }
+        if (!isSlotActive()) return
+        setConnectionState('connecting')
+        setReconnectOverlay(runtime.reconnectOverlay)
+        transitionSessionFsm(REMOTE_SESSION_STATES.RECONNECTING, {
+          reason: 'ice_restart',
+          attempt,
+          maxAttempts,
+          sessionId,
+        })
+      }
+      slotRtc.onTransportChange = (path) => {
+        updateControllerSlotSession(sessionId, {
+          transportPath: path,
+          highSpeedTransit: path === 'relay-tcp',
+        })
+        if (!isSlotActive()) return
+        const mappedState =
+          path === 'relay-tcp'
+            ? REMOTE_SESSION_STATES.STREAMING_WS
+            : path === 'relay-turn'
+              ? REMOTE_SESSION_STATES.STREAMING_TURN
+              : REMOTE_SESSION_STATES.STREAMING_P2P
+        transitionSessionFsm(mappedState, { path, sessionId })
+      }
+      slotRtc.onControlMessage = (msg) => {
+        const slot = sessionPoolRef.current.get(sessionId)
+        handleIncomingControlRef.current(msg, slot?.session.remoteClientId || undefined)
+      }
+      slotRtc.onBinaryMediaPacket = (pkt) => {
+        deliverNativePacket(pkt, 'rtc', sessionId)
+      }
+
+      return runtime
+    },
+    [deliverNativePacket, transitionSessionFsm, updateControllerSlotSession]
+  )
+
+  const teardownControllerSlot = useCallback(
+    (
+      sessionId: string,
+      options?: {
+        sendRemoteClose?: boolean
+        reason?: string
+        lockHost?: boolean
+        kickedOut?: boolean
+        toastMessage?: string
+        toastType?: 'info' | 'warning' | 'error'
+      }
+    ) => {
+      const pool = sessionPoolRef.current
+      const { closed, nextActive } = pool.close(sessionId)
+      if (!closed) return null
+      if (closed.runtime.nativeMediaTransport) {
+        closed.runtime.nativeMediaTransport.close()
+        closed.runtime.nativeMediaTransport = null
+      }
+      if (options?.sendRemoteClose && closed.session.remoteClientId) {
+        const remoteId = closed.session.remoteClientId
+        if (closed.runtime.virtualDisplayId !== null) {
+          signalingRef.current
+            ?.requestRpc(remoteId, 'system:remove_virtual_display', {
+              displayId: closed.runtime.virtualDisplayId,
+            })
+            .catch(() => {})
+        }
+        if (closed.session.privacyMode !== 'off') {
+          signalingRef.current
+            ?.requestRpc(remoteId, 'system:privacy_screen', { mode: 'off' })
+            .catch(() => {})
+        }
+        if (closed.session.remoteMute) {
+          signalingRef.current?.requestRpc(remoteId, 'system:mute', { muted: false }).catch(() => {})
+        }
+        if (options.lockHost ?? closed.session.autoLockOnDisconnect) {
+          closed.runtime.rtc.sendControl({ type: 'SimpleAction.lockScreen' })
+        }
+        signalingRef.current?.send({
+          type: 'session:close',
+          toClientId: remoteId,
+          sessionId: closed.sessionId,
+          lockHost: Boolean(options.lockHost ?? closed.session.autoLockOnDisconnect),
+        })
+      }
+      if (options?.kickedOut) {
+        closed.runtime.rtc.markKickedOut()
+      } else {
+        closed.runtime.rtc.cleanup()
+      }
+      if (!nextActive) {
+        window.easyRemoteNative?.setWindowContentProtection?.(false).catch(() => {})
+        closeSessionFsm(options?.reason || 'session_closed')
+      }
+      syncActiveSlotToUi()
+      if (options?.toastMessage) {
+        pushToast(options.toastType || 'info', options.toastMessage)
+      }
+      return closed
+    },
+    [closeSessionFsm, pushToast, syncActiveSlotToUi]
+  )
+
+  const switchActiveSession = useCallback(
+    (sessionId: string) => {
+      const pool = sessionPoolRef.current
+      const target = pool.switchTo(sessionId)
+      if (!target) return
+      if (target.session.minimized) {
+        pool.updateSession(sessionId, { minimized: false })
+      }
+      syncActiveSlotToUi()
+      if (target.runtime.connectionState === 'connected') {
+        transitionSessionFsm(
+          target.session.highSpeedTransit
+            ? REMOTE_SESSION_STATES.STREAMING_TURN
+            : REMOTE_SESSION_STATES.STREAMING_P2P,
+          { source: 'tab_switch', sessionId }
+        )
+      }
+      target.runtime.rtc.sendControl({ type: 'cursor:query' })
+    },
+    [syncActiveSlotToUi, transitionSessionFsm]
+  )
+
   const openDirectMediaTransport = useCallback(
-    (sessionId?: string): { hostWsUrl: string; mediaTunnelId: string } | null => {
+    (sessionId: string, highSpeedTransit: boolean): { hostWsUrl: string; mediaTunnelId: string } | null => {
       try {
-        closeDirectMediaTransport()
+        const pool = sessionPoolRef.current
+        const targetSlot = sessionId ? pool.get(sessionId) : pool.getActive()
+        const resolvedSessionId = targetSlot?.sessionId || sessionId || ''
+        closeDirectMediaTransport(resolvedSessionId || undefined)
+        const activeRtc = targetSlot?.runtime.rtc ?? rtcRef.current
+        if (!highSpeedTransit && activeRtc?.getTransportPath() !== 'relay-tcp') return null
         const cleanSess =
-          String(sessionId || Date.now())
+          String(resolvedSessionId || Date.now())
             .replace(/[^a-zA-Z0-9_-]/g, '')
             .slice(0, 32) || String(Date.now())
         const mediaTunnelId = `media_${cleanSess}_${String(Date.now()).slice(-6)}`
@@ -863,31 +1398,32 @@ export const AppProvider: React.FC<{
         const hostWsUrl = buildTunnelWsUrl(sigUrl, mediaTunnelId, 'host', sigTok, accTok)
 
         const transport = new NativeMediaTransportClient()
-        let firstPktMarked = false
         transport.connect(
           ctrlWsUrl,
           (pkt) => {
-            if (!firstPktMarked) {
-              firstPktMarked = true
-              setConnectionState('connected')
-              setConnectStage('connected')
-              transitionSessionFsm(REMOTE_SESSION_STATES.STREAMING_P2P, { source: 'direct_media_ws' })
-            }
-            for (const fn of mediaPacketListenersRef.current) fn(pkt)
+            deliverNativePacket(pkt, 'tunnel', resolvedSessionId || undefined)
           },
           (connected) => {
-            if (!connected && activeSessionRef.current?.nativeDirectMedia) {
-              setActiveSession((prev) => (prev ? { ...prev, nativeDirectMedia: false } : null))
+            if (!connected && resolvedSessionId) {
+              const slotNow = pool.get(resolvedSessionId)
+              if (slotNow?.session.nativeDirectMedia) {
+                updateControllerSlotSession(resolvedSessionId, { nativeDirectMedia: false })
+              }
             }
           }
         )
-        nativeMediaTransportRef.current = transport
+        if (targetSlot) {
+          targetSlot.runtime.nativeMediaTransport = transport
+        }
+        if (!resolvedSessionId || pool.activeSessionId === resolvedSessionId) {
+          nativeMediaTransportRef.current = transport
+        }
         return { hostWsUrl, mediaTunnelId }
       } catch {
         return null
       }
     },
-    [buildTunnelWsUrl, closeDirectMediaTransport, transitionSessionFsm]
+    [buildTunnelWsUrl, closeDirectMediaTransport, deliverNativePacket, updateControllerSlotSession]
   )
   const remoteTermListenersRef = useRef<Set<(payload: { termId: string; data: string }) => void>>(
     new Set()
@@ -925,21 +1461,6 @@ export const AppProvider: React.FC<{
   useEffect(() => {
     localAbilityMapRef.current = localAbilityMap
   }, [localAbilityMap])
-
-  const dismissToast = useCallback((id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id))
-  }, [])
-
-  const pushToast = useCallback(
-    (type: ToastItem['type'], message: string) => {
-      const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
-      setToasts((prev) => [...prev.slice(-3), { id, type, message }])
-      setTimeout(() => {
-        dismissToast(id)
-      }, 3400)
-    },
-    [dismissToast]
-  )
 
   // Sync Electron native system info OR Web runtime environment telemetry
   useEffect(() => {
@@ -1067,10 +1588,12 @@ export const AppProvider: React.FC<{
 
   // Sync preventSleep, closeAction, autoStart & proxy settings to Electron
   useEffect(() => {
-    rtcRef.current?.setCustomRelayServers(
-      toRtcIceServers(settings.customRelayServers || []),
-      settings.preferCustomRelayFirst !== false
-    )
+    const ice = toRtcIceServers(settings.customRelayServers || [])
+    const prefer = settings.preferCustomRelayFirst !== false
+    for (const slot of sessionPoolRef.current.list()) {
+      slot.runtime.rtc.setCustomRelayServers(ice, prefer)
+    }
+    hostRtcRef.current?.setCustomRelayServers(ice, prefer)
   }, [settings.customRelayServers, settings.preferCustomRelayFirst])
 
   useEffect(() => {
@@ -1087,10 +1610,10 @@ export const AppProvider: React.FC<{
         online: signalingConnected,
         localId: localCodeId || '',
         activeControlledCount: controlledSessions.length,
-        activeControllingCount: activeSession ? 1 : 0,
+        activeControllingCount: openSessions.length,
       })
       .catch(() => {})
-  }, [signalingConnected, localCodeId, controlledSessions.length, activeSession])
+  }, [signalingConnected, localCodeId, controlledSessions.length, openSessions.length])
 
   useEffect(() => {
     const applyLowPower = (lowPower: boolean) => {
@@ -1102,9 +1625,34 @@ export const AppProvider: React.FC<{
     })
     const onVisibilityChange = () => {
       if (typeof document === 'undefined') return
-      const hasSession = Boolean(activeSessionRef.current || controlledSessionsRef.current.length > 0)
+      const slots = sessionPoolRef.current.list()
+      const hasSession = slots.length > 0 || controlledSessionsRef.current.length > 0
       const hidden = document.visibilityState !== 'visible'
       applyLowPower(!hasSession && hidden)
+      if (!hidden && slots.length > 0) {
+        const client = signalingRef.current
+        if (client && !client.connected) {
+          client.connect()
+        } else if (client?.connected) {
+          for (const slot of slots) {
+            if (
+              slot.session.remoteClientId &&
+              !slot.session.isLoopback &&
+              slot.runtime.connectionState !== 'connected'
+            ) {
+              slot.runtime.pendingSession = {
+                sessionId: slot.sessionId,
+                remoteClientId: slot.session.remoteClientId,
+              }
+              client.send({
+                type: 'session:resume',
+                sessionId: slot.sessionId,
+                toClientId: slot.session.remoteClientId,
+              })
+            }
+          }
+        }
+      }
     }
     document.addEventListener('visibilitychange', onVisibilityChange)
     return () => {
@@ -1116,7 +1664,10 @@ export const AppProvider: React.FC<{
   useEffect(() => {
     if (!signalingConnected) return
     const timer = window.setInterval(() => {
-      rtcRef.current?.prefetchIceCredentials(true).catch(() => {})
+      for (const slot of sessionPoolRef.current.list()) {
+        slot.runtime.rtc.prefetchIceCredentials(true).catch(() => {})
+      }
+      hostRtcRef.current?.prefetchIceCredentials(true).catch(() => {})
     }, 9.5 * 60 * 1000)
     return () => window.clearInterval(timer)
   }, [signalingConnected])
@@ -1125,10 +1676,12 @@ export const AppProvider: React.FC<{
     const q = activeSession?.quality || 'hd'
     const tierCap = q === 'original' ? 25 : q === 'speed' ? 6 : 16
     const locked = Boolean(activeSession?.customBitrateEnabled)
-    rtcRef.current?.setSoftBweConfig({
+    const cfg = {
       enabled: !locked,
       maxMbps: locked ? activeSession?.customBitrateMbps || tierCap : tierCap,
-    })
+    }
+    rtcRef.current?.setSoftBweConfig(cfg)
+    hostRtcRef.current?.setSoftBweConfig(cfg)
   }, [
     activeSession?.sessionId,
     activeSession?.quality,
@@ -1185,7 +1738,7 @@ export const AppProvider: React.FC<{
             payload,
           })
         }
-      } else {
+      } else if (!hostRtcRef.current?.sendChannelDirect(ch, payload)) {
         signalingRef.current?.send({
           type: 'relay:channel',
           toClientId: targetId,
@@ -1204,14 +1757,13 @@ export const AppProvider: React.FC<{
   useEffect(() => {
     const accTok = settings.account?.loggedIn ? settings.account.token || '' : ''
     const client = new SignalingClient(settings.signalingUrl, settings.signalingToken || '', accTok)
-    const rtc = new WebRTCSessionManager(client)
+    const hostRtc = new WebRTCSessionManager(client)
     if (preferredStunUrlsRef.current.length > 0) {
-      rtc.setPreferredStunServers(preferredStunUrlsRef.current)
+      hostRtc.setPreferredStunServers(preferredStunUrlsRef.current)
     }
-    rtc.setCustomRelayServers(
-      toRtcIceServers(settings.customRelayServers || []),
-      settings.preferCustomRelayFirst !== false
-    )
+    const initialCustomRelays = toRtcIceServers(settings.customRelayServers || [])
+    const initialPreferCustom = settings.preferCustomRelayFirst !== false
+    hostRtc.setCustomRelayServers(initialCustomRelays, initialPreferCustom)
     const relayNode =
       settings.backboneNodes?.find((n) => n.kind === 'aliyun' && n.url) ||
       settings.backboneNodes?.find((n) => n.kind !== 'lan' && n.url)
@@ -1221,10 +1773,14 @@ export const AppProvider: React.FC<{
         .replace(/^ws:/i, 'http:')
         .replace(/\/ws\/?$/i, '')
         .replace(/\/+$/, '')
-      rtc.setFallbackIceEndpoint(httpBase, relayNode.authToken || settings.signalingToken || '', accTok)
+      const relayTok = relayNode.authToken || settings.signalingToken || ''
+      fallbackIceEndpointRef.current = { httpBase, relayTok, accTok }
+      hostRtc.setFallbackIceEndpoint(httpBase, relayTok, accTok)
+    } else {
+      fallbackIceEndpointRef.current = null
     }
     signalingRef.current = client
-    rtcRef.current = rtc
+    hostRtcRef.current = hostRtc
 
     const unsubMedia = window.easyRemoteNative?.onMediaPacket?.((pkt) => {
       const ss = secondScreenRef.current
@@ -1295,16 +1851,21 @@ export const AppProvider: React.FC<{
       const target = activeHostPeerIdRef.current
       if (target && (pkt.streamId === 'main-remote' || pkt.streamId === 'main-audio')) {
         let sentDirect = false
-        if (pkt.bytes && pkt.bytes.byteLength > 0) {
-          sentDirect = rtc.sendBinaryMediaFrame(
+        const bytes =
+          pkt.bytes ||
+          (pkt.base64 && hostRtc.isMediaVideoConnected()
+            ? Uint8Array.from(atob(pkt.base64), (ch) => ch.charCodeAt(0))
+            : undefined)
+        if (bytes && bytes.byteLength > 0) {
+          sentDirect = hostRtc.sendBinaryMediaFrame(
             pkt.packetType,
             pkt.codecId,
             pkt.timestampMs,
-            pkt.bytes,
+            bytes,
             pkt.streamId
           )
         } else {
-          sentDirect = rtc.sendChannelDirect(STREAMER_CHANNELS.BINARY, {
+          sentDirect = hostRtc.sendChannelDirect(STREAMER_CHANNELS.BINARY, {
             type: 'dc:media_packet',
             streamId: pkt.streamId,
             packetType: pkt.packetType,
@@ -1333,6 +1894,7 @@ export const AppProvider: React.FC<{
         cursorPollTimerRef.current = null
       }
       lastCursorHashRef.current = ''
+      activeHostShowsCursorRef.current = false
       if (activeHostNativeStreamIdRef.current) {
         window.easyRemoteNative?.stopNativeMediaStream?.(activeHostNativeStreamIdRef.current).catch(() => {})
         activeHostNativeStreamIdRef.current = null
@@ -1341,16 +1903,19 @@ export const AppProvider: React.FC<{
         window.easyRemoteNative?.stopNativeMediaStream?.(activeHostAudioStreamIdRef.current).catch(() => {})
         activeHostAudioStreamIdRef.current = null
       }
-      rtc.setHostVideoPaused(false)
+      hostRtc.setHostVideoPaused(false)
     }
 
     const startHostCursorAndAudio = (peerClientId: string) => {
-      stopHostAuxLoops()
+      if (cursorPollTimerRef.current !== null) window.clearInterval(cursorPollTimerRef.current)
+      lastCursorHashRef.current = ''
       const bridge = window.easyRemoteNative
       if (!bridge) return
 
       // Start 48kHz CoreAudio system audio loopback stream automatically when TCC is granted
-      if (screenRecordingGrantedRef.current) {
+      if (activeHostNativeStreamIdRef.current) {
+        void hostRtc.setHostVideoPaused(true)
+      } else if (screenRecordingGrantedRef.current && !activeHostAudioStreamIdRef.current) {
         bridge
           .startNativeMediaStream?.({
             streamId: 'main-audio',
@@ -1364,7 +1929,7 @@ export const AppProvider: React.FC<{
           .catch(() => {})
       }
 
-      // 200ms dynamic cursor shape synchronization with FNV-1a deduplication & overlap guard
+      // 200ms dynamic cursor shape & visibility synchronization with FNV-1a deduplication
       let cursorPollBusy = false
       cursorPollTimerRef.current = window.setInterval(async () => {
         if (cursorPollBusy || activeHostPeerIdRef.current !== peerClientId) return
@@ -1374,16 +1939,17 @@ export const AppProvider: React.FC<{
             type: 'get_cursor_info',
             lastHash: lastCursorHashRef.current,
           })
-          if (res?.changed && res.shapeHash && res.pngBase64) {
+          if (res?.changed && res.shapeHash && (res.pngBase64 || res.visible === false)) {
             lastCursorHashRef.current = res.shapeHash
-            rtc.sendControl({
+            hostRtc.sendControl({
               type: 'cursor:shape',
               shapeHash: res.shapeHash,
               hotspotX: res.hotspotX || 0,
               hotspotY: res.hotspotY || 0,
               width: res.width || 16,
               height: res.height || 16,
-              pngBase64: res.pngBase64,
+              pngBase64: res.pngBase64 || '',
+              visible: res.visible !== false,
             })
           }
         } catch {
@@ -1391,7 +1957,7 @@ export const AppProvider: React.FC<{
         } finally {
           cursorPollBusy = false
         }
-      }, 200)
+      }, 60)
     }
 
     const executeHostRpc = createHostRpcHandler({
@@ -1402,17 +1968,45 @@ export const AppProvider: React.FC<{
       activeHostDisplayIndexRef,
       activeHostAudioStreamIdRef,
       activeHostNativeStreamIdRef,
+      activeHostShowsCursorRef,
       screenRecordingGrantedRef,
       activeHostPeerIdRef,
       isAuthorizedSnapshotPeer: (fromCid) =>
         devicesRef.current.some(
           (d) => d.isLivePeer && d.clientId === fromCid && Boolean(d.isSameAccount)
         ),
-      onNativeVideoActive: (active) => rtc.setHostVideoPaused(active),
+      onNativeVideoActive: (active) => hostRtc.setHostVideoPaused(active),
+      onPrivacyScreenChanged: (mode) => {
+        hostSessionPolicyRef.current.privacyActive = mode !== 'off'
+      },
+      onSystemMuteChanged: (muted) => {
+        hostSessionPolicyRef.current.mutedByRemote = muted
+      },
+      onVirtualDisplayCreated: (displayId) => {
+        if (!hostSessionPolicyRef.current.virtualDisplayIds.includes(displayId)) {
+          hostSessionPolicyRef.current.virtualDisplayIds.push(displayId)
+        }
+      },
+      onVirtualDisplayRemoved: (displayId) => {
+        hostSessionPolicyRef.current.virtualDisplayIds =
+          hostSessionPolicyRef.current.virtualDisplayIds.filter((id) => id !== displayId)
+      },
       buildTunnelWsUrl,
     })
 
     const handleIncomingControl = async (msg: Record<string, any>, peerClientId?: string) => {
+      if (msg.type === 'request_keyframe') {
+        if (peerClientId && peerClientId === activeHostPeerIdRef.current) hostRtc.requestMediaKeyframe()
+        return
+      }
+      if (msg.type === 'SimpleAction.setHostCursorCapture') {
+        const showsCursor = Boolean(msg.showsCursor)
+        activeHostShowsCursorRef.current = showsCursor
+        window.easyRemoteNative
+          ?.reconfigureNativeMediaStream?.('main-remote', { showsCursor })
+          .catch(() => {})
+        return
+      }
       if (msg.type === 'term:output') {
         for (const fn of remoteTermListenersRef.current) {
           fn({ termId: msg.termId, data: msg.data })
@@ -1463,7 +2057,7 @@ export const AppProvider: React.FC<{
           })
         }
         const bweMbps = msg.maxBitrateMbps ?? msg.bitrateMbps
-        await rtc.applyHostStreamConstraints({
+        await hostRtc.applyHostStreamConstraints({
           width: msg.width ? Number(msg.width) : undefined,
           height: msg.height ? Number(msg.height) : undefined,
           fps: msg.fps ? Number(msg.fps) : undefined,
@@ -1471,7 +2065,7 @@ export const AppProvider: React.FC<{
           followHost: Boolean(msg.followHost),
         })
         if (msg.quality || msg.fps) {
-          rtc.configureRelayQuality(msg.quality || 'hd', Number(msg.fps || 30))
+          hostRtc.configureRelayQuality(msg.quality || 'hd', Number(msg.fps || 30))
         }
         if (peerClientId && !msg.bweReason) {
           client.send({
@@ -1651,13 +2245,15 @@ export const AppProvider: React.FC<{
       }
 
       if (msg.type === 'transport:switch_relay') {
-        rtc.switchToRelay('host')
+        hostRtc.switchToRelay('host')
         return
       }
 
       if (msg.type === 'SimpleAction.privacyScreen') {
+        const privMode = msg.mode || 'off'
+        hostSessionPolicyRef.current.privacyActive = privMode !== 'off'
         await window.easyRemoteNative?.setPrivacyScreen?.({
-          mode: msg.mode || 'off',
+          mode: privMode,
           screensaverPreset: msg.screensaverPreset,
           customWallpaper: msg.customWallpaper,
         })
@@ -1665,7 +2261,14 @@ export const AppProvider: React.FC<{
       }
 
       if (msg.type === 'SimpleAction.muteAudio') {
-        await window.easyRemoteNative?.setSystemMute?.(Boolean(msg.muted))
+        const muted = Boolean(msg.muted)
+        hostSessionPolicyRef.current.mutedByRemote = muted
+        await window.easyRemoteNative?.setSystemMute?.(muted)
+        return
+      }
+
+      if (msg.type === 'SimpleAction.setAutoLock') {
+        hostSessionPolicyRef.current.autoLockOnDisconnect = Boolean(msg.enabled)
         return
       }
 
@@ -1682,15 +2285,25 @@ export const AppProvider: React.FC<{
         return
       }
 
-      if (msg.type === 'cursor:shape' && msg.pngBase64) {
-        setRemoteCursor({
-          shapeHash: msg.shapeHash,
+      if (msg.type === 'cursor:shape' && (msg.pngBase64 || msg.visible === false)) {
+        const nextCursor: RemoteCursorShape = {
+          shapeHash: msg.shapeHash || 'HIDDEN',
           hotspotX: Number(msg.hotspotX || 0),
           hotspotY: Number(msg.hotspotY || 0),
           width: Number(msg.width || 16),
           height: Number(msg.height || 16),
-          pngBase64: msg.pngBase64,
-        })
+          pngBase64: msg.pngBase64 || '',
+          visible: msg.visible !== false,
+        }
+        const ownerSlot = peerClientId
+          ? sessionPoolRef.current.list().find((s) => s.session.remoteClientId === peerClientId)
+          : sessionPoolRef.current.getActive()
+        if (ownerSlot) {
+          ownerSlot.runtime.remoteCursor = nextCursor
+        }
+        if (!ownerSlot || ownerSlot.sessionId === sessionPoolRef.current.activeSessionId) {
+          setRemoteCursor(nextCursor)
+        }
         return
       }
 
@@ -1698,7 +2311,7 @@ export const AppProvider: React.FC<{
         const idx = Math.max(0, Number(msg.displayIndex || 0))
         activeHostDisplayIndexRef.current = idx
         await window.easyRemoteNative?.selectCaptureDisplay?.(idx)
-        await rtc.switchHostCaptureDisplay().catch(() => {})
+        await hostRtc.switchHostCaptureDisplay().catch(() => {})
         if (activeHostNativeStreamIdRef.current && window.easyRemoteNative) {
           const src = await window.easyRemoteNative.getCaptureSourceId().catch(() => null)
           if (src?.displayId) {
@@ -1710,6 +2323,7 @@ export const AppProvider: React.FC<{
               fps: 60,
               bitrate: 18_000_000,
               codec: 'h264',
+              showsCursor: activeHostShowsCursorRef.current,
               captureAudio: true,
             })
           }
@@ -1741,77 +2355,26 @@ export const AppProvider: React.FC<{
       }
     }
 
-    rtc.onRemoteStream = (stream) => {
-      setLiveMediaStream(stream)
-      setConnectionState('connected')
-      setConnectStage('first_frame')
-      transitionSessionFsm(
-        activeSessionRef.current?.highSpeedTransit
-          ? REMOTE_SESSION_STATES.STREAMING_TURN
-          : REMOTE_SESSION_STATES.STREAMING_P2P,
-        { source: 'webrtc_stream' }
-      )
-    }
-    rtc.onRelayFrame = (frame) => {
-      setRelayFrame(frame)
-      setConnectionState('connected')
-      setConnectStage('connected')
-      transitionSessionFsm(REMOTE_SESSION_STATES.STREAMING_WS, { source: 'relay_frame' })
-    }
-    rtc.onStats = (stats) => setLiveStats(stats)
-    rtc.onConnectStage = (stage) => {
-      setConnectStage(stage)
-    }
-    rtc.onConnectionState = (st) => {
-      if (st === 'connected') setConnectionState('connected')
-      else if (st === 'failed') {
-        setConnectionState('failed')
-        transitionSessionFsm(REMOTE_SESSION_STATES.RECONNECTING, { reason: 'ice_failed' })
-      } else if (st === 'disconnected') {
-        setConnectionState('disconnected')
-        transitionSessionFsm(REMOTE_SESSION_STATES.RECONNECTING, { reason: 'ice_disconnected' })
-      } else if (st === 'connecting' || st === 'new') setConnectionState('connecting')
-    }
-    rtc.onIceRestarting = (attempt, maxAttempts) => {
-      setConnectionState('connecting')
-      transitionSessionFsm(REMOTE_SESSION_STATES.RECONNECTING, {
-        reason: 'ice_restart',
-        attempt,
-        maxAttempts,
-      })
-    }
-    rtc.onTransportChange = (path) => {
-      const mappedState =
-        path === 'relay-tcp'
-          ? REMOTE_SESSION_STATES.STREAMING_WS
-          : path === 'relay-turn'
-            ? REMOTE_SESSION_STATES.STREAMING_TURN
-            : REMOTE_SESSION_STATES.STREAMING_P2P
-      transitionSessionFsm(mappedState, { path })
-      setActiveSession((prev) =>
-        prev ? { ...prev, transportPath: path, highSpeedTransit: path === 'relay-tcp' } : null
-      )
-    }
-    rtc.onControlMessage = (msg) => {
+    handleIncomingControlRef.current = handleIncomingControl
+
+    hostRtc.onControlMessage = (msg) => {
       handleIncomingControl(msg, activeHostPeerIdRef.current || undefined)
     }
-    rtc.onChannelRpc = (reqId, channelName, action, payload) => {
+    hostRtc.onHostPeerDisconnected = (sid) => {
+      const closed = teardownHostSession('host_ice_disconnected', { expectedSessionId: sid })
+      if (closed) {
+        pushToast('info', '主控端连接已超时断开，已自动恢复本机状态')
+      }
+    }
+    hostRtc.onChannelRpc = (reqId, channelName, action, payload) => {
       executeHostRpc(action, payload, activeHostPeerIdRef.current || '', (ok, dataOrErr) => {
-        rtc.replyChannelRpc(channelName, reqId, ok, dataOrErr)
+        hostRtc.replyChannelRpc(channelName, reqId, ok, dataOrErr)
       })
     }
-    rtc.onBinaryMediaPacket = (pkt) => {
-      setConnectionState('connected')
-      setConnectStage('connected')
-      transitionSessionFsm(
-        activeSessionRef.current?.highSpeedTransit
-          ? REMOTE_SESSION_STATES.STREAMING_TURN
-          : REMOTE_SESSION_STATES.STREAMING_P2P,
-        { source: 'binary_media_packet' }
-      )
-      for (const fn of mediaPacketListenersRef.current) fn(pkt)
+    hostRtc.onLocalKeyframeRequest = () => {
+      window.easyRemoteNative?.requestNativeKeyframe?.('main-remote').catch(() => {})
     }
-    rtc.onMicAudioPacket = ({ base64, sampleRate }) => {
+    hostRtc.onMicAudioPacket = ({ base64, sampleRate }) => {
       if (!hostMicPlayerRef.current) {
         hostMicPlayerRef.current = new NativeAudioPlayer()
       }
@@ -1820,6 +2383,19 @@ export const AppProvider: React.FC<{
     }
 
     const unsubPrivacy = window.easyRemoteNative?.onPrivacyDismissed?.(() => {
+      hostSessionPolicyRef.current.privacyActive = false
+      const controllerId = activeHostPeerIdRef.current
+      if (controllerId) {
+        client.send({
+          type: 'channel:event',
+          toClientId: controllerId,
+          payload: {
+            type: 'privacy:dismissed',
+            sessionId: activeHostSessionIdRef.current,
+            reason: 'local_hotkey',
+          },
+        })
+      }
       pushToast('info', '本地通过快捷键退出了隐私防偷窥遮罩')
     })
 
@@ -1838,10 +2414,40 @@ export const AppProvider: React.FC<{
         lastRttUiUpdateAtRef.current = 0
         setSignalingRttMs(0)
         setRttHistory((prev) => (prev.length === 0 ? prev : []))
+        for (const slot of sessionPoolRef.current.list()) {
+          if (slot.session.remoteClientId && !slot.session.isLoopback) {
+            slot.runtime.reconnectOverlay = {
+              active: true,
+              attempt: 1,
+              maxAttempts: 5,
+              message: '信令连接暂时中断，正在自动重连并恢复画面...',
+            }
+            if (slot.sessionId === sessionPoolRef.current.activeSessionId) {
+              setReconnectOverlay(slot.runtime.reconnectOverlay)
+            }
+          }
+        }
         return
       }
       if (!wasConnected) {
-        void rtc.prefetchIceCredentials().catch(() => {})
+        void hostRtc.prefetchIceCredentials().catch(() => {})
+        for (const slot of sessionPoolRef.current.list()) {
+          void slot.runtime.rtc.prefetchIceCredentials().catch(() => {})
+          if (slot.session.remoteClientId && !slot.session.isLoopback) {
+            slot.runtime.pendingSession = {
+              sessionId: slot.sessionId,
+              remoteClientId: slot.session.remoteClientId,
+            }
+            if (slot.sessionId === sessionPoolRef.current.activeSessionId) {
+              pendingControllerSessionRef.current = slot.runtime.pendingSession
+            }
+            client.send({
+              type: 'session:resume',
+              sessionId: slot.sessionId,
+              toClientId: slot.session.remoteClientId,
+            })
+          }
+        }
       }
       if (appLowPowerRef.current || (typeof document !== 'undefined' && document.visibilityState !== 'visible')) {
         return
@@ -1865,7 +2471,7 @@ export const AppProvider: React.FC<{
       if (ownerClientId) {
         const sentDirect =
           ownerClientId === activeHostPeerIdRef.current &&
-          rtc.sendChannelDirect(STREAMER_CHANNELS.TEXT, { type: 'term:output', termId, data })
+          hostRtc.sendChannelDirect(STREAMER_CHANNELS.TEXT, { type: 'term:output', termId, data })
         if (!sentDirect) {
           client.send({
             type: 'channel:event',
@@ -1881,7 +2487,7 @@ export const AppProvider: React.FC<{
       if (ownerClientId) {
         const sentDirect =
           ownerClientId === activeHostPeerIdRef.current &&
-          rtc.sendChannelDirect(STREAMER_CHANNELS.TEXT, { type: 'term:exit', termId, code })
+          hostRtc.sendChannelDirect(STREAMER_CHANNELS.TEXT, { type: 'term:exit', termId, code })
         if (!sentDirect) {
           client.send({
             type: 'channel:event',
@@ -1899,7 +2505,7 @@ export const AppProvider: React.FC<{
       const payload = { type: 'chrome:frame', ...frame }
       const sentDirect =
         ownerClientId === activeHostPeerIdRef.current &&
-        rtc.sendChannelDirect(STREAMER_CHANNELS.BINARY, payload)
+        hostRtc.sendChannelDirect(STREAMER_CHANNELS.BINARY, payload)
       if (!sentDirect) {
         client.send({
           type: 'channel:event',
@@ -2139,6 +2745,11 @@ export const AppProvider: React.FC<{
         // Same-account unattended control (or verified assist-code match): auto-accept like UURemote.
         if (msg.autoAccept && (!isSameAccount || curSettings.allowSameAccountControl)) {
           if (isElectronRuntime) {
+            if (activeHostSessionIdRef.current && activeHostSessionIdRef.current !== msg.sessionId) {
+              teardownHostSession('takeover_handoff')
+            }
+            activeHostSessionIdRef.current = msg.sessionId
+            activeHostPeerIdRef.current = msg.fromClientId
             const info = await window.easyRemoteNative?.getSystemInfo?.().catch(() => null)
             if (info) {
               const granted = info.screenRecordingStatus === 'granted'
@@ -2153,7 +2764,7 @@ export const AppProvider: React.FC<{
               sameAccount: isSameAccount,
               startedAt: Date.now(),
             })
-            void rtc.preacquireDisplayStream().catch(() => {})
+            void hostRtc.preacquireDisplayStream().catch(() => {})
             client.send({
               type: 'session:accept',
               toClientId: msg.fromClientId,
@@ -2190,21 +2801,111 @@ export const AppProvider: React.FC<{
         return
       }
 
+      if (msg.type === 'session:peer_reconnecting') {
+        const slot = msg.sessionId ? sessionPoolRef.current.get(msg.sessionId) : null
+        if (slot) {
+          slot.runtime.connectionState = 'disconnected'
+          slot.runtime.reconnectOverlay = {
+            active: true,
+            attempt: 1,
+            maxAttempts: 5,
+            message: msg.message || '对端网络波动，正在尝试 12 秒内无感重连...',
+          }
+          if (sessionPoolRef.current.activeSessionId === slot.sessionId) {
+            setConnectionState('disconnected')
+            setReconnectOverlay(slot.runtime.reconnectOverlay)
+            transitionSessionFsm(REMOTE_SESSION_STATES.RECONNECTING, { reason: 'peer_reconnecting' })
+          }
+        } else if (activeHostSessionIdRef.current === msg.sessionId) {
+          pushToast('info', msg.message || '主控端网络波动，等待 12 秒内恢复...')
+        }
+        return
+      }
+
+      if (msg.type === 'session:resume' && msg.sessionId && msg.fromClientId) {
+        if (activeHostSessionIdRef.current === msg.sessionId) {
+          activeHostPeerIdRef.current = msg.fromClientId
+          void hostRtc.preacquireDisplayStream().catch(() => {})
+          client.send({
+            type: 'session:accept',
+            toClientId: msg.fromClientId,
+            sessionId: msg.sessionId,
+            resumed: true,
+          })
+        }
+        return
+      }
+
       if (msg.type === 'session:accept') {
-        const pending = pendingControllerSessionRef.current
-        if (pending && pending.sessionId === msg.sessionId) {
-          setConnectStage('ice_stun')
-          transitionSessionFsm(REMOTE_SESSION_STATES.HANDSHAKING, { sessionId: msg.sessionId })
+        const slot = msg.sessionId ? sessionPoolRef.current.get(msg.sessionId) : null
+        const pending = slot?.runtime.pendingSession
+        if (slot && pending && pending.sessionId === msg.sessionId) {
+          slot.runtime.pendingSession = null
+          slot.runtime.connectStage = 'ice_stun'
+          if (sessionPoolRef.current.activeSessionId === msg.sessionId) {
+            pendingControllerSessionRef.current = null
+            setConnectStage('ice_stun')
+            transitionSessionFsm(REMOTE_SESSION_STATES.HANDSHAKING, { sessionId: msg.sessionId })
+          }
           try {
-            await rtc.startAsController(msg.sessionId, msg.fromClientId, {
-              highSpeedTransit: Boolean(activeSessionRef.current?.highSpeedTransit),
+            await slot.runtime.rtc.startAsController(msg.sessionId, msg.fromClientId, {
+              highSpeedTransit: Boolean(slot.session.highSpeedTransit),
               localAbilityMap: localAbilityMapRef.current || undefined,
             })
 
             const curSet = settingsRef.current
-            const sessNow = activeSessionRef.current
-            // Auto Virtual Display when enabled in settings
-            if (curSet.autoVirtualDisplay && sessNow && !sessNow.isLoopback) {
+            const slotAfter = sessionPoolRef.current.get(msg.sessionId)
+            const sessNow = slotAfter?.session
+            if (!slotAfter || !sessNow || sessNow.sessionId !== msg.sessionId) return
+
+            // Auto Virtual Display: prioritize mobile HiDPI virtual screen, else desktop autoVirtualDisplay
+            let mobileVirtualSize: { width: number; height: number } | null = null
+            if (
+              detectMobileController() &&
+              sessNow.deviceOs === 'macos' &&
+              !sessNow.isLoopback &&
+              sessNow.autoRotateMobileDisplay !== false &&
+              !msg.resumed
+            ) {
+              const dpr = Math.max(1, Number(window.devicePixelRatio || 1))
+              const coarse = Boolean(window.matchMedia?.('(pointer: coarse)')?.matches)
+              const spec = computeMobileControllerDisplaySpec({
+                cssWidth: Number(window.visualViewport?.width || window.innerWidth || 390),
+                cssHeight: Number(window.visualViewport?.height || window.innerHeight || 844),
+                dpr,
+                hiDPI: true,
+                coarsePointer: coarse,
+              })
+              const vd = await client
+                .requestRpc<{ ok?: boolean; displayId?: number; pixelWidth?: number; pixelHeight?: number }>(
+                  msg.fromClientId,
+                  'system:create_virtual_display',
+                  {
+                    width: spec.logicalWidth,
+                    height: spec.logicalHeight,
+                    refreshRate: sessNow.fps || 60,
+                    hiDPI: spec.hiDPI,
+                  }
+                )
+                .catch(() => null)
+              if (vd?.ok && vd.displayId) {
+                slotAfter.runtime.virtualDisplayId = vd.displayId
+                if (sessionPoolRef.current.activeSessionId === msg.sessionId) {
+                  activeVirtualDisplayIdRef.current = vd.displayId
+                }
+                mobileVirtualSize = {
+                  width: Number(vd.pixelWidth || spec.pixelWidth),
+                  height: Number(vd.pixelHeight || spec.pixelHeight),
+                }
+                updateControllerSlotSession(msg.sessionId, {
+                  customResolution: `${spec.logicalWidth}×${spec.logicalHeight}`,
+                })
+              }
+            } else if (
+              curSet.autoVirtualDisplay &&
+              !sessNow.isLoopback &&
+              !slotAfter.runtime.virtualDisplayId
+            ) {
               client
                 .requestRpc<{ ok?: boolean; displayId?: number }>(
                   msg.fromClientId,
@@ -2218,15 +2919,31 @@ export const AppProvider: React.FC<{
                 )
                 .then((vd) => {
                   if (vd?.ok && vd.displayId) {
-                    activeVirtualDisplayIdRef.current = vd.displayId
+                    const s = sessionPoolRef.current.get(msg.sessionId)
+                    if (s) s.runtime.virtualDisplayId = vd.displayId
+                    if (sessionPoolRef.current.activeSessionId === msg.sessionId) {
+                      activeVirtualDisplayIdRef.current = vd.displayId
+                    }
                     pushToast('info', '已自动为本次远控创建匹配分辨率虚拟屏')
                   }
                 })
                 .catch(() => {})
             }
 
+            // Sync controller auto-lock policy to host so host can lock on unexpected disconnect
+            if (!sessNow.isLoopback) {
+              client.send({
+                type: 'channel:event',
+                toClientId: msg.fromClientId,
+                payload: {
+                  type: 'SimpleAction.setAutoLock',
+                  enabled: Boolean(sessNow.autoLockOnDisconnect),
+                },
+              })
+            }
+
             // Auto Privacy Screen when defaultPrivacyMode is configured
-            if (curSet.defaultPrivacyMode && curSet.defaultPrivacyMode !== 'off' && sessNow && !sessNow.isLoopback) {
+            if (curSet.defaultPrivacyMode && curSet.defaultPrivacyMode !== 'off' && !sessNow.isLoopback) {
               client
                 .requestRpc(msg.fromClientId, 'system:privacy_screen', {
                   mode: curSet.defaultPrivacyMode,
@@ -2240,15 +2957,22 @@ export const AppProvider: React.FC<{
               pushToast('info', '已按安全设置自动启用被控端防窥遮罩')
             }
 
-            // Default Native Hardware Engine (ScreenCaptureKit + VideoToolbox) for macOS Electron peers
-            if (curSet.preferNativeEngine && isElectronRuntime && sessNow?.deviceOs === 'macos') {
-              const codecChoice = sessNow.nativeCodec || 'hevc'
-              const followHost = (sessNow.resolutionMode ?? 'controlled') === 'controlled'
-              const phys = getPhysicalCaptureSize(3840, 2160)
+            // Default Native Hardware Engine (ScreenCaptureKit + VideoToolbox) for BOTH Electron & WebCodecs mobile/web clients
+            const supportedNativeCodec =
+              curSet.preferNativeEngine && sessNow.deviceOs === 'macos'
+                ? await detectPreferredNativeCodec()
+                : null
+            if (supportedNativeCodec) {
+              const codecChoice: 'h264' | 'hevc' =
+                sessNow.nativeCodec === 'hevc' && supportedNativeCodec === 'hevc'
+                  ? 'hevc'
+                  : supportedNativeCodec
+              const followHost = !mobileVirtualSize && (sessNow.resolutionMode ?? 'controlled') === 'controlled'
+              const phys = mobileVirtualSize || getPhysicalCaptureSize(3840, 2160)
               const defaultMbps =
                 sessNow.customBitrateMbps ||
                 (sessNow.quality === 'original' ? 50 : sessNow.quality === 'speed' ? 4 : 16)
-              const direct = openDirectMediaTransport(msg.sessionId)
+              const direct = openDirectMediaTransport(msg.sessionId, sessNow.highSpeedTransit)
               client
                 .requestRpc<{ ok?: boolean }>(msg.fromClientId, 'system:start_native_media', {
                   codec: codecChoice,
@@ -2259,27 +2983,23 @@ export const AppProvider: React.FC<{
                   bitrate: Math.round(defaultMbps * 1_000_000),
                   colorMode: sessNow.colorMode || 'normal',
                   hdr: Boolean(sessNow.hdrEnabled),
+                  showsCursor: shouldCaptureHostCursor(sessNow),
                   directMediaWsUrl: direct?.hostWsUrl,
                 })
                 .then((nm) => {
                   if (nm?.ok) {
-                    setActiveSession((prev) =>
-                      prev && prev.sessionId === msg.sessionId
-                        ? {
-                            ...prev,
-                            nativeEngineEnabled: true,
-                            nativeCodec: codecChoice,
-                            nativeDirectMedia: Boolean(direct?.hostWsUrl),
-                            transportPath: 'native-hw',
-                          }
-                        : prev
-                    )
+                    updateControllerSlotSession(msg.sessionId, {
+                      nativeEngineEnabled: true,
+                      nativeCodec: codecChoice,
+                      nativeDirectMedia: Boolean(direct?.hostWsUrl),
+                      ...(direct?.hostWsUrl ? { transportPath: 'native-hw' } : {}),
+                    })
                   } else {
-                    closeDirectMediaTransport()
+                    closeDirectMediaTransport(msg.sessionId)
                   }
                 })
                 .catch(() => {
-                  closeDirectMediaTransport()
+                  closeDirectMediaTransport(msg.sessionId)
                 })
             }
 
@@ -2312,16 +3032,20 @@ export const AppProvider: React.FC<{
       }
 
       if (msg.type === 'session:takeover') {
-        closeSessionFsm('takeover')
-        rtc.cleanup()
-        stopHostAuxLoops()
-        activeHostPeerIdRef.current = null
-        removeControlledSession()
-        setLiveMediaStream(null)
-        setRelayFrame(null)
-        setLiveStats(null)
-        setActiveSession(null)
-        pushToast('warning', msg.message || '当前远控会话已被其他端接管')
+        const targetSlot = msg.sessionId
+          ? sessionPoolRef.current.get(msg.sessionId)
+          : msg.fromClientId
+            ? sessionPoolRef.current.list().find((s) => s.session.remoteClientId === msg.fromClientId) || null
+            : sessionPoolRef.current.getActive()
+        if (!targetSlot) {
+          return
+        }
+        teardownControllerSlot(targetSlot.sessionId, {
+          reason: 'takeover',
+          kickedOut: true,
+          toastMessage: msg.message || '当前远控会话已被其他端接管',
+          toastType: 'warning',
+        })
         return
       }
 
@@ -2339,13 +3063,25 @@ export const AppProvider: React.FC<{
           h265Codec: Boolean(remoteAbilities.codec_h265),
           relayTransport: true,
         }
-        rtc.setNegotiatedAbilities(negotiated)
-        setActiveSession((prev) => (prev ? { ...prev, negotiatedAbilities: negotiated } : null))
+        const targetSlot =
+          (msg.sessionId && sessionPoolRef.current.get(msg.sessionId)) ||
+          (msg.fromClientId &&
+            sessionPoolRef.current.list().find((s) => s.session.remoteClientId === msg.fromClientId)) ||
+          sessionPoolRef.current.getActive()
+        if (targetSlot) {
+          targetSlot.runtime.rtc.setNegotiatedAbilities(negotiated)
+          updateControllerSlotSession(targetSlot.sessionId, { negotiatedAbilities: negotiated })
+        }
         return
       }
 
       if (msg.type === 'relay:frame') {
-        rtc.handleIncomingRelayFrame({
+        const targetSlot =
+          (msg.sessionId && sessionPoolRef.current.get(msg.sessionId)) ||
+          (msg.fromClientId &&
+            sessionPoolRef.current.list().find((s) => s.session.remoteClientId === msg.fromClientId)) ||
+          sessionPoolRef.current.getActive()
+        targetSlot?.runtime.rtc.handleIncomingRelayFrame({
           dataUrl: msg.dataUrl,
           width: msg.width,
           height: msg.height,
@@ -2362,10 +3098,12 @@ export const AppProvider: React.FC<{
           timestampMs: msg.timestampMs,
           base64: msg.base64 || '',
         }
-        setConnectionState('connected')
-        setConnectStage('connected')
-        transitionSessionFsm(REMOTE_SESSION_STATES.STREAMING_WS, { source: 'relay_media_packet' })
-        for (const fn of mediaPacketListenersRef.current) fn(pkt)
+        const targetSlot =
+          (msg.sessionId && sessionPoolRef.current.get(msg.sessionId)) ||
+          (msg.fromClientId &&
+            sessionPoolRef.current.list().find((s) => s.session.remoteClientId === msg.fromClientId)) ||
+          sessionPoolRef.current.getActive()
+        deliverNativePacket(pkt, 'signaling', targetSlot?.sessionId)
         return
       }
 
@@ -2480,7 +3218,7 @@ export const AppProvider: React.FC<{
       if (msg.type === 'relay:channel' && msg.payload) {
         if (msg.payload.type === 'transport:switch_relay') {
           activeHostPeerIdRef.current = msg.fromClientId
-          rtc.switchToRelay('host')
+          hostRtc.switchToRelay('host')
           return
         }
         handleIncomingControl(msg.payload, msg.fromClientId)
@@ -2488,36 +3226,70 @@ export const AppProvider: React.FC<{
       }
 
       if (msg.type === 'session:reject' || msg.type === 'session:error') {
-        closeSessionFsm(msg.type)
-        pushToast('error', msg.message || '对方拒绝了远程连接')
-        setActiveSession(null)
-        setLiveMediaStream(null)
-        setRelayFrame(null)
+        const targetSlot =
+          (msg.sessionId && sessionPoolRef.current.get(msg.sessionId)) ||
+          (msg.fromClientId &&
+            sessionPoolRef.current.list().find((s) => s.session.remoteClientId === msg.fromClientId)) ||
+          sessionPoolRef.current.getActive()
+        if (targetSlot) {
+          teardownControllerSlot(targetSlot.sessionId, {
+            reason: msg.type,
+            toastMessage: msg.message || '对方拒绝了远程连接',
+            toastType: 'error',
+          })
+        } else {
+          closeSessionFsm(msg.type)
+          pendingControllerSessionRef.current = null
+          setReconnectOverlay(null)
+          pushToast('error', msg.message || '对方拒绝了远程连接')
+        }
         return
       }
 
       if (msg.type === 'session:close') {
-        closeSessionFsm('remote_close')
-        if (msg.lockHost || (activeSessionRef.current?.autoLockOnDisconnect && !activeSessionRef.current?.remoteClientId)) {
-          window.easyRemoteNative?.lockScreen?.()
+        const isHostClose = Boolean(
+          activeHostSessionIdRef.current &&
+            (!msg.sessionId || msg.sessionId === activeHostSessionIdRef.current)
+        )
+        const ctrlSlot = msg.sessionId
+          ? sessionPoolRef.current.get(msg.sessionId)
+          : msg.fromClientId
+            ? sessionPoolRef.current.list().find((s) => s.session.remoteClientId === msg.fromClientId) || null
+            : sessionPoolRef.current.getActive()
+        if (!isHostClose && !ctrlSlot) {
+          return
         }
-        window.easyRemoteNative?.setPrivacyScreen?.({ mode: 'off' }).catch(() => {})
-        window.easyRemoteNative?.setSystemMute?.(false).catch(() => {})
-        rtc.cleanup()
-        stopHostAuxLoops()
-        activeHostPeerIdRef.current = null
-        removeControlledSession(msg.sessionId)
-        setLiveMediaStream(null)
-        setRelayFrame(null)
-        setLiveStats(null)
-        setRemoteCursor(null)
-        setActiveSession(null)
-        pushToast('info', '对端已结束远程会话')
+        const closeReason = msg.reason === 'peer_disconnect' ? 'peer_disconnect' : 'remote_close'
+        if (isHostClose) {
+          teardownHostSession(closeReason, {
+            lockHost: Boolean(msg.lockHost),
+            expectedSessionId: msg.sessionId,
+          })
+          pushToast(
+            msg.reason === 'peer_disconnect' ? 'warning' : 'info',
+            msg.message || '主控端已结束远程会话'
+          )
+        }
+        if (ctrlSlot) {
+          teardownControllerSlot(ctrlSlot.sessionId, {
+            reason: closeReason,
+            toastMessage: msg.message || '对端已结束远程会话',
+            toastType: msg.reason === 'peer_disconnect' ? 'warning' : 'info',
+          })
+        }
         return
       }
 
       if (msg.type === 'webrtc:offer') {
         try {
+          if (activeHostSessionIdRef.current && msg.sessionId && activeHostSessionIdRef.current !== msg.sessionId) {
+            teardownHostSession('takeover_handoff')
+          } else if (activeHostPeerIdRef.current && activeHostPeerIdRef.current !== msg.fromClientId) {
+            stopHostAuxLoops()
+          }
+          if (msg.sessionId) {
+            activeHostSessionIdRef.current = msg.sessionId
+          }
           activeHostPeerIdRef.current = msg.fromClientId
           if (isElectronRuntime && !screenRecordingGrantedRef.current) {
             client.send({
@@ -2526,7 +3298,7 @@ export const AppProvider: React.FC<{
               payload: { type: 'capture:untrusted' },
             })
           }
-          await rtc.handleOfferAsHost(msg.sessionId, msg.fromClientId, msg.sdp, {
+          await hostRtc.handleOfferAsHost(msg.sessionId, msg.fromClientId, msg.sdp, {
             forceTurnRelay: Boolean(msg.forceTurnRelay),
             iceRestart: Boolean(msg.iceRestart),
           })
@@ -2547,12 +3319,26 @@ export const AppProvider: React.FC<{
       }
 
       if (msg.type === 'webrtc:answer') {
-        await rtc.handleAnswer(msg.sdp)
+        const targetSlot =
+          (msg.sessionId && sessionPoolRef.current.get(msg.sessionId)) ||
+          sessionPoolRef.current.getActive()
+        await targetSlot?.runtime.rtc.handleAnswer(msg.sdp, msg.sessionId)
         return
       }
 
       if (msg.type === 'webrtc:ice') {
-        await rtc.handleIceCandidate(msg.candidate, msg.sessionId)
+        const isForHost = Boolean(
+          (msg.sessionId && msg.sessionId === activeHostSessionIdRef.current) ||
+            (!msg.sessionId && msg.fromClientId && msg.fromClientId === activeHostPeerIdRef.current)
+        )
+        if (isForHost) {
+          await hostRtc.handleIceCandidate(msg.candidate, msg.sessionId)
+        } else {
+          const targetSlot =
+            (msg.sessionId && sessionPoolRef.current.get(msg.sessionId)) ||
+            sessionPoolRef.current.getActive()
+          await targetSlot?.runtime.rtc.handleIceCandidate(msg.candidate, msg.sessionId)
+        }
         return
       }
 
@@ -2615,11 +3401,37 @@ export const AppProvider: React.FC<{
           return
         }
         if (msg.payload.type === 'control:untrusted') {
-          setRemoteControlUntrusted(true)
+          const slot =
+            (msg.fromClientId &&
+              sessionPoolRef.current.list().find((s) => s.session.remoteClientId === msg.fromClientId)) ||
+            sessionPoolRef.current.getActive()
+          if (slot) slot.runtime.remoteControlUntrusted = true
+          if (!slot || slot.sessionId === sessionPoolRef.current.activeSessionId) {
+            setRemoteControlUntrusted(true)
+          }
           return
         }
         if (msg.payload.type === 'capture:untrusted') {
-          setRemoteCaptureUntrusted(true)
+          const slot =
+            (msg.fromClientId &&
+              sessionPoolRef.current.list().find((s) => s.session.remoteClientId === msg.fromClientId)) ||
+            sessionPoolRef.current.getActive()
+          if (slot) slot.runtime.remoteCaptureUntrusted = true
+          if (!slot || slot.sessionId === sessionPoolRef.current.activeSessionId) {
+            setRemoteCaptureUntrusted(true)
+          }
+          return
+        }
+        if (msg.payload.type === 'privacy:dismissed') {
+          const targetSlot =
+            (msg.payload.sessionId && sessionPoolRef.current.get(msg.payload.sessionId)) ||
+            (msg.fromClientId &&
+              sessionPoolRef.current.list().find((s) => s.session.remoteClientId === msg.fromClientId)) ||
+            sessionPoolRef.current.getActive()
+          if (targetSlot) {
+            updateControllerSlotSession(targetSlot.sessionId, { privacyMode: 'off' })
+          }
+          pushToast('warning', '被控端已通过本地快捷键退出隐私防偷窥模式')
           return
         }
         if (msg.payload.type === 'stream:reconfigured') {
@@ -2678,6 +3490,8 @@ export const AppProvider: React.FC<{
         secondScreenFallbackRef.current = null
       }
       stopHostAuxLoops()
+      activeHostSessionIdRef.current = null
+      activeHostPeerIdRef.current = null
       unsubStatus()
       unsubTerm?.()
       unsubTermExit?.()
@@ -2693,7 +3507,12 @@ export const AppProvider: React.FC<{
       unsubMedia?.()
       unsubPrivacy?.()
       unsubMsg()
-      rtc.cleanup()
+      for (const slot of sessionPoolRef.current.clear()) {
+        slot.runtime.nativeMediaTransport?.close()
+        slot.runtime.rtc.cleanup()
+      }
+      rtcRef.current = null
+      hostRtc.cleanup()
       client.disconnect()
     }
   }, [])
@@ -2894,8 +3713,13 @@ export const AppProvider: React.FC<{
       if (accept) {
         try {
           if (!isElectronRuntime || !screenRecordingGrantedRef.current) {
-            await rtcRef.current?.preacquireDisplayStream()
+            await hostRtcRef.current?.preacquireDisplayStream()
           }
+          if (activeHostSessionIdRef.current && activeHostSessionIdRef.current !== req.sessionId) {
+            teardownHostSession('takeover_handoff')
+          }
+          activeHostSessionIdRef.current = req.sessionId
+          activeHostPeerIdRef.current = req.fromClientId
           upsertControlledSession({
             sessionId: req.sessionId,
             fromClientId: req.fromClientId,
@@ -2929,28 +3753,8 @@ export const AppProvider: React.FC<{
       }
       setIncomingRequest(null)
     },
-    [incomingRequest, isElectronRuntime, pushToast, upsertControlledSession]
+    [incomingRequest, isElectronRuntime, pushToast, teardownHostSession, upsertControlledSession]
   )
-
-  const cleanupHostControlledHardware = useCallback(() => {
-    window.easyRemoteNative?.injectInput?.({ type: 'release_all_mouse' }).catch(() => {})
-    window.easyRemoteNative?.setPrivacyScreen?.({ mode: 'off' }).catch(() => {})
-    window.easyRemoteNative?.setSystemMute?.(false).catch(() => {})
-    if (cursorPollTimerRef.current !== null) {
-      window.clearInterval(cursorPollTimerRef.current)
-      cursorPollTimerRef.current = null
-    }
-    if (activeHostNativeStreamIdRef.current) {
-      window.easyRemoteNative?.stopNativeMediaStream?.(activeHostNativeStreamIdRef.current).catch(() => {})
-      activeHostNativeStreamIdRef.current = null
-    }
-    if (activeHostAudioStreamIdRef.current) {
-      window.easyRemoteNative?.stopNativeMediaStream?.(activeHostAudioStreamIdRef.current).catch(() => {})
-      activeHostAudioStreamIdRef.current = null
-    }
-    activeHostPeerIdRef.current = null
-    rtcRef.current?.cleanup()
-  }, [])
 
   const disconnectControlledSession = useCallback(
     (sessionId?: string) => {
@@ -2964,14 +3768,10 @@ export const AppProvider: React.FC<{
         toClientId: controlled.fromClientId,
         sessionId: controlled.sessionId,
       })
-      const remaining = list.filter((s) => s.sessionId !== controlled.sessionId)
-      removeControlledSession(controlled.sessionId)
-      if (remaining.length === 0) {
-        cleanupHostControlledHardware()
-      }
+      teardownHostSession('local_disconnect', { expectedSessionId: controlled.sessionId })
       pushToast('info', `已断开「${controlled.fromName}」的远程控制`)
     },
-    [cleanupHostControlledHardware, pushToast, removeControlledSession]
+    [pushToast, teardownHostSession]
   )
 
   const disconnectAllControlledSessions = useCallback(() => {
@@ -2984,10 +3784,9 @@ export const AppProvider: React.FC<{
         sessionId: s.sessionId,
       })
     }
-    removeControlledSession()
-    cleanupHostControlledHardware()
+    teardownHostSession('local_disconnect')
     pushToast('info', `已断开全部 ${list.length} 路远程控制`)
-  }, [cleanupHostControlledHardware, pushToast, removeControlledSession])
+  }, [pushToast, teardownHostSession])
 
   const {
     markAuthExpired,
@@ -3188,15 +3987,12 @@ export const AppProvider: React.FC<{
 
   const startLocalLoopbackStream = useCallback(async () => {
     const localDev = devices.find((d) => d.isLocal) ?? devices[0]
+    const existingLoop = sessionPoolRef.current.list().find((s) => s.session.isLoopback)
+    if (existingLoop) {
+      teardownControllerSlot(existingLoop.sessionId, { reason: 'loopback_restart' })
+    }
     const sessionId = `loop_${Date.now()}`
-    closeSessionFsm('loopback_restart')
-    transitionSessionFsm(REMOTE_SESSION_STATES.HANDSHAKING, { sessionId, loopback: true })
-    setConnectStage('ice_stun')
-    setConnectStartedAt(Date.now())
-    setLiveStats(null)
-    setLiveMediaStream(null)
-    setConnectionState('connecting')
-    setActiveSession({
+    const config: RemoteSessionConfig = {
       sessionId,
       deviceId: localDev.id,
       isRealStream: true,
@@ -3206,7 +4002,7 @@ export const AppProvider: React.FC<{
       mode: 'control',
       minimized: false,
       fullscreen: true,
-      toolbarExpanded: true,
+      toolbarExpanded: !detectMobileController(),
       quality: 'hd',
       fps: 60,
       resolutionMode: 'controlled',
@@ -3215,7 +4011,10 @@ export const AppProvider: React.FC<{
       hdrEnabled: false,
       mouseMode: 'smart',
       gameMouseMode: false,
-      windowMode: 'fill',
+      windowMode: 'adaptive',
+      touchInputMode: detectMobileController() ? 'pointer' : 'touch',
+      touchPointerSpeed: 1.35,
+      autoRotateMobileDisplay: true,
       smallWindowOpacity: 88,
       highSpeedTransit: false,
       activeMonitorId: localDev.monitors[0]?.id ?? 'm1',
@@ -3236,18 +4035,38 @@ export const AppProvider: React.FC<{
       customBitrateMbps: 16,
       smallWindowTopMost: false,
       connectedAt: Date.now(),
+    }
+    const runtime = createControllerSlotRuntime(sessionId, config)
+    runtime.connectStage = 'ice_stun'
+    const { evicted } = sessionPoolRef.current.open({
+      sessionId,
+      deviceId: localDev.id,
+      session: config,
+      runtime,
     })
+    for (const ev of evicted) {
+      ev.runtime.nativeMediaTransport?.close()
+      if (ev.session.remoteClientId) {
+        signalingRef.current?.send({
+          type: 'session:close',
+          toClientId: ev.session.remoteClientId,
+          sessionId: ev.sessionId,
+        })
+      }
+      ev.runtime.rtc.cleanup()
+    }
+    transitionSessionFsm(REMOTE_SESSION_STATES.HANDSHAKING, { sessionId, loopback: true })
+    syncActiveSlotToUi()
     try {
       await window.easyRemoteNative?.setWindowContentProtection?.(true).catch(() => {})
-      await rtcRef.current?.startLocalLoopback()
+      await runtime.rtc.startLocalLoopback()
       pushToast('success', 'WebRTC 本机实时采集与编码通道已打通')
     } catch (err: any) {
       await window.easyRemoteNative?.setWindowContentProtection?.(false).catch(() => {})
-      closeSessionFsm('loopback_failed')
-      setActiveSession(null)
+      teardownControllerSlot(sessionId, { reason: 'loopback_failed' })
       pushToast('warning', `未开始屏幕采集：${err?.message || '已取消授权'}`)
     }
-  }, [closeSessionFsm, devices, pushToast, transitionSessionFsm])
+  }, [createControllerSlotRuntime, devices, pushToast, syncActiveSlotToUi, teardownControllerSlot, transitionSessionFsm])
 
   const startSession = useCallback(
     (
@@ -3259,41 +4078,26 @@ export const AppProvider: React.FC<{
         return
       }
       const mode = options?.mode ?? 'control'
-      const sessionId = `sess_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
-      closeSessionFsm('start_session')
-      transitionSessionFsm(REMOTE_SESSION_STATES.REQUESTING, { sessionId, clientId: device.clientId })
-      setConnectStage('signaling')
-      setConnectStartedAt(Date.now())
-      setLiveMediaStream(null)
-      setLiveStats(null)
-      setConnectionState('connecting')
-      setRemoteControlUntrusted(false)
-      setRemoteCaptureUntrusted(false)
-      setRemoteDisplayModes([])
-
-      pendingControllerSessionRef.current = { sessionId, remoteClientId: device.clientId }
-      signalingRef.current.send({
-        type: 'session:request',
-        sessionId,
-        targetClientId: device.clientId,
-        mode,
-        requireCode: false,
-      })
-      if (device.capabilities?.inputInjection) {
-        signalingRef.current
-          .requestRpc<{ ok?: boolean; modes?: NativeDisplayMode[] }>(
-            device.clientId,
-            'system:list_display_modes'
-          )
-          .then((res) => {
-            if (res?.modes && res.modes.length > 0) {
-              setRemoteDisplayModes(res.modes)
-            }
-          })
-          .catch(() => {})
+      const existingSlot = sessionPoolRef.current
+        .list()
+        .find(
+          (s) =>
+            !s.session.isLoopback &&
+            (s.session.deviceId === device.id || s.session.remoteClientId === device.clientId)
+        )
+      if (existingSlot && existingSlot.session.mode === mode && !options?.launchAppId && !options?.launchAppName) {
+        switchActiveSession(existingSlot.sessionId)
+        return
+      }
+      if (existingSlot) {
+        teardownControllerSlot(existingSlot.sessionId, {
+          sendRemoteClose: true,
+          reason: 'restart_same_device',
+        })
       }
 
-      setActiveSession({
+      const sessionId = `sess_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+      const config: RemoteSessionConfig = {
         sessionId,
         deviceId: device.id,
         remoteClientId: device.clientId,
@@ -3304,7 +4108,7 @@ export const AppProvider: React.FC<{
         mode,
         minimized: false,
         fullscreen: true,
-        toolbarExpanded: true,
+        toolbarExpanded: !detectMobileController(),
         quality: 'hd',
         fps: 60,
         resolutionMode: 'controlled',
@@ -3313,7 +4117,10 @@ export const AppProvider: React.FC<{
         hdrEnabled: false,
         mouseMode: 'smart',
         gameMouseMode: false,
-        windowMode: 'fill',
+        windowMode: 'adaptive',
+        touchInputMode: detectMobileController() ? 'pointer' : 'touch',
+        touchPointerSpeed: 1.35,
+        autoRotateMobileDisplay: true,
         smallWindowOpacity: 88,
         highSpeedTransit: false,
         activeMonitorId: device.monitors[0]?.id ?? 'm1',
@@ -3336,19 +4143,73 @@ export const AppProvider: React.FC<{
         launchAppId: options?.launchAppId,
         launchAppName: options?.launchAppName,
         connectedAt: Date.now(),
+      }
+      const runtime = createControllerSlotRuntime(sessionId, config)
+      runtime.pendingSession = { sessionId, remoteClientId: device.clientId }
+      const { evicted } = sessionPoolRef.current.open({
+        sessionId,
+        deviceId: device.id,
+        session: config,
+        runtime,
       })
+      for (const ev of evicted) {
+        ev.runtime.nativeMediaTransport?.close()
+        if (ev.session.remoteClientId) {
+          signalingRef.current?.send({
+            type: 'session:close',
+            toClientId: ev.session.remoteClientId,
+            sessionId: ev.sessionId,
+          })
+        }
+        ev.runtime.rtc.cleanup()
+      }
+      transitionSessionFsm(REMOTE_SESSION_STATES.REQUESTING, { sessionId, clientId: device.clientId })
+      syncActiveSlotToUi()
+
+      signalingRef.current.send({
+        type: 'session:request',
+        sessionId,
+        targetClientId: device.clientId,
+        mode,
+        requireCode: false,
+      })
+      if (device.capabilities?.inputInjection) {
+        signalingRef.current
+          .requestRpc<{ ok?: boolean; modes?: NativeDisplayMode[] }>(
+            device.clientId,
+            'system:list_display_modes'
+          )
+          .then((res) => {
+            if (res?.modes && res.modes.length > 0) {
+              const slotNow = sessionPoolRef.current.get(sessionId)
+              if (slotNow) slotNow.runtime.remoteDisplayModes = res.modes
+              if (sessionPoolRef.current.activeSessionId === sessionId) {
+                setRemoteDisplayModes(res.modes)
+              }
+            }
+          })
+          .catch(() => {})
+      }
 
       // Hydrate device_preferences from ~/.easyremote/device_preferences.json
       const prefKey = device.codeId.replace(/\s+/g, '')
       window.easyRemoteNative?.getDevicePrefs?.(prefKey).then((res) => {
         if (res?.ok && res.preferences) {
-          setActiveSession((prev) =>
-            prev && prev.sessionId === sessionId ? { ...prev, ...res.preferences } : prev
-          )
+          updateControllerSlotSession(sessionId, res.preferences)
         }
       }).catch(() => {})
     },
-    [pushToast, settings.defaultAutoLock, settings.defaultPrivacyMode]
+    [
+      createControllerSlotRuntime,
+      pushToast,
+      settings.defaultAutoLock,
+      settings.defaultPrivacyMode,
+      switchActiveSession,
+      syncActiveSlotToUi,
+      teardownControllerSlot,
+      transitionSessionFsm,
+      updateControllerSlotSession,
+    ]
   )
 
   const connectByAssistCode = useCallback(
@@ -3367,6 +4228,13 @@ export const AppProvider: React.FC<{
         pushToast('error', `未在当前信令节点找到在线设备 ${formatted}，请确认对方在线且接入同一信令节点`)
         return false
       }
+      const existingSlot = sessionPoolRef.current
+        .list()
+        .find((s) => !s.session.isLoopback && s.session.remoteClientId === peerMatch.clientId)
+      if (existingSlot) {
+        switchActiveSession(existingSlot.sessionId)
+        return true
+      }
       const isSameAccount = Boolean(
         localAccountId && peerMatch.accountId && peerMatch.accountId === localAccountId
       )
@@ -3375,31 +4243,7 @@ export const AppProvider: React.FC<{
         return false
       }
       const sessionId = `assist_${Date.now()}`
-      closeSessionFsm('connect_assist_code')
-      transitionSessionFsm(REMOTE_SESSION_STATES.REQUESTING, { sessionId, clientId: peerMatch.clientId })
-      setConnectStage('signaling')
-      setConnectStartedAt(Date.now())
-      pendingControllerSessionRef.current = { sessionId, remoteClientId: peerMatch.clientId }
-      setLiveMediaStream(null)
-      setLiveStats(null)
-      setConnectionState('connecting')
-      signalingRef.current.send({
-        type: 'session:request',
-        sessionId,
-        targetClientId: peerMatch.clientId,
-        targetCodeId: cleanId,
-        assistCode: assistCode.trim(),
-        mode: 'control',
-        requireCode: !isSameAccount,
-      })
-      setFavorites((prev) =>
-        prev.map((f) =>
-          f.deviceId.replace(/\s+/g, '') === cleanId
-            ? { ...f, os: peerMatch.os || f.os, online: true, lastConnected: '刚刚' }
-            : f
-        )
-      )
-      setActiveSession({
+      const config: RemoteSessionConfig = {
         sessionId,
         deviceId: `live-${peerMatch.clientId}`,
         remoteClientId: peerMatch.clientId,
@@ -3410,7 +4254,7 @@ export const AppProvider: React.FC<{
         mode: 'control',
         minimized: false,
         fullscreen: true,
-        toolbarExpanded: true,
+        toolbarExpanded: !detectMobileController(),
         quality: 'hd',
         fps: 60,
         resolutionMode: 'controlled',
@@ -3419,7 +4263,10 @@ export const AppProvider: React.FC<{
         hdrEnabled: false,
         mouseMode: 'smart',
         gameMouseMode: false,
-        windowMode: 'fill',
+        windowMode: 'adaptive',
+        touchInputMode: detectMobileController() ? 'pointer' : 'touch',
+        touchPointerSpeed: 1.35,
+        autoRotateMobileDisplay: true,
         smallWindowOpacity: 88,
         highSpeedTransit: false,
         activeMonitorId: peerMatch.monitors?.[0]?.id ?? 'm1',
@@ -3440,42 +4287,123 @@ export const AppProvider: React.FC<{
         customBitrateMbps: 16,
         smallWindowTopMost: false,
         connectedAt: Date.now(),
+      }
+      const runtime = createControllerSlotRuntime(sessionId, config)
+      runtime.pendingSession = { sessionId, remoteClientId: peerMatch.clientId }
+      const { evicted } = sessionPoolRef.current.open({
+        sessionId,
+        deviceId: config.deviceId,
+        session: config,
+        runtime,
       })
+      for (const ev of evicted) {
+        ev.runtime.nativeMediaTransport?.close()
+        if (ev.session.remoteClientId) {
+          signalingRef.current?.send({
+            type: 'session:close',
+            toClientId: ev.session.remoteClientId,
+            sessionId: ev.sessionId,
+          })
+        }
+        ev.runtime.rtc.cleanup()
+      }
+      transitionSessionFsm(REMOTE_SESSION_STATES.REQUESTING, { sessionId, clientId: peerMatch.clientId })
+      syncActiveSlotToUi()
+
+      signalingRef.current.send({
+        type: 'session:request',
+        sessionId,
+        targetClientId: peerMatch.clientId,
+        targetCodeId: cleanId,
+        assistCode: assistCode.trim(),
+        mode: 'control',
+        requireCode: !isSameAccount,
+      })
+      setFavorites((prev) =>
+        prev.map((f) =>
+          f.deviceId.replace(/\s+/g, '') === cleanId
+            ? { ...f, os: peerMatch.os || f.os, online: true, lastConnected: '刚刚' }
+            : f
+        )
+      )
       return true
     },
-    [livePeers, pushToast]
+    [
+      createControllerSlotRuntime,
+      livePeers,
+      pushToast,
+      switchActiveSession,
+      syncActiveSlotToUi,
+      transitionSessionFsm,
+    ]
   )
 
   const updateSession = useCallback((patch: Partial<RemoteSessionConfig>) => {
-    setActiveSession((prev) => {
-      if (!prev) return null
-      const next = { ...prev, ...patch }
-      const prefPatch: Record<string, any> = {}
-      for (const k of [
-        'quality',
-        'fps',
-        'resolutionMode',
-        'customResolution',
-        'colorMode',
-        'hdrEnabled',
-        'mouseMode',
-        'highSpeedTransit',
-        'privacyMode',
-        'remoteMute',
-        'autoLockOnDisconnect',
-      ] as const) {
-        if (k in patch) prefPatch[k] = next[k]
+    const activeSlot = sessionPoolRef.current.getActive()
+    const prev = activeSlot?.session || activeSessionRef.current
+    if (!prev) return
+    const next = { ...prev, ...patch }
+    if ('autoLockOnDisconnect' in patch && prev.remoteClientId && !prev.isLoopback) {
+      const policyPayload = {
+        type: 'SimpleAction.setAutoLock',
+        enabled: Boolean(next.autoLockOnDisconnect),
       }
-      if (Object.keys(prefPatch).length > 0 && window.easyRemoteNative?.setDevicePrefs) {
-        const cleanKey = prev.deviceId.replace(/^live-/, '')
-        window.easyRemoteNative.setDevicePrefs(cleanKey, prefPatch).catch(() => {})
+      rtcRef.current?.sendControl(policyPayload)
+      signalingRef.current?.send({
+        type: 'channel:event',
+        toClientId: prev.remoteClientId,
+        payload: policyPayload,
+      })
+    }
+    if (
+      ('mouseMode' in patch || 'gameMouseMode' in patch || 'mode' in patch) &&
+      prev.remoteClientId &&
+      !prev.isLoopback
+    ) {
+      const prevCursor = shouldCaptureHostCursor(prev)
+      const nextCursor = shouldCaptureHostCursor(next)
+      if (prevCursor !== nextCursor) {
+        rtcRef.current?.sendControl({
+          type: 'SimpleAction.setHostCursorCapture',
+          showsCursor: nextCursor,
+        })
+        if (prev.nativeEngineEnabled) {
+          signalingRef.current
+            ?.requestRpc(prev.remoteClientId, 'system:reconfigure_native_media', {
+              showsCursor: nextCursor,
+            })
+            .catch(() => {})
+        }
       }
-      return next
-    })
-  }, [])
+    }
+    const prefPatch: Record<string, any> = {}
+    for (const k of [
+      'quality',
+      'fps',
+      'resolutionMode',
+      'customResolution',
+      'colorMode',
+      'hdrEnabled',
+      'mouseMode',
+      'highSpeedTransit',
+      'privacyMode',
+      'remoteMute',
+      'autoLockOnDisconnect',
+      'touchInputMode',
+      'touchPointerSpeed',
+    ] as const) {
+      if (k in patch) prefPatch[k] = next[k]
+    }
+    if (Object.keys(prefPatch).length > 0 && window.easyRemoteNative?.setDevicePrefs) {
+      const cleanKey = prev.deviceId.replace(/^live-/, '')
+      window.easyRemoteNative.setDevicePrefs(cleanKey, prefPatch).catch(() => {})
+    }
+    updateControllerSlotSession(prev.sessionId, next)
+  }, [updateControllerSlotSession])
 
   const switchTransportMode = useCallback(
     (highSpeedTransit: boolean) => {
+      if (!highSpeedTransit) closeDirectMediaTransport()
       transitionSessionFsm(
         highSpeedTransit
           ? REMOTE_SESSION_STATES.STREAMING_TURN
@@ -3506,28 +4434,30 @@ export const AppProvider: React.FC<{
         pushToast('info', '正在切换回纯 P2P 直连模式（零中继流量）...')
       }
     },
-    [activeSession?.remoteClientId, activeSession?.sessionId, pushToast, transitionSessionFsm, updateSession]
+    [activeSession?.remoteClientId, activeSession?.sessionId, closeDirectMediaTransport, pushToast, transitionSessionFsm, updateSession]
   )
 
   const reconnectActiveSession = useCallback(() => {
-    const sess = activeSessionRef.current
-    if (!sess) return
+    const slot = sessionPoolRef.current.getActive()
+    const sess = slot?.session
+    if (!slot || !sess) return
     if (sess.isRealStream && sess.remoteClientId && signalingRef.current?.connected) {
       const nextSessionId = `sess_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
-      transitionSessionFsm(REMOTE_SESSION_STATES.RECONNECTING, { reason: 'manual_reconnect' })
-      transitionSessionFsm(REMOTE_SESSION_STATES.REQUESTING, { sessionId: nextSessionId })
-      setConnectStage('signaling')
-      setConnectStartedAt(Date.now())
-      pendingControllerSessionRef.current = {
+      teardownControllerSlot(slot.sessionId, { reason: 'manual_reconnect' })
+      const nextConfig: RemoteSessionConfig = { ...sess, sessionId: nextSessionId }
+      const nextRuntime = createControllerSlotRuntime(nextSessionId, nextConfig)
+      nextRuntime.pendingSession = {
         sessionId: nextSessionId,
         remoteClientId: sess.remoteClientId,
       }
-      rtcRef.current?.cleanup()
-      setLiveMediaStream(null)
-      setRelayFrame(null)
-      setLiveStats(null)
-      setConnectionState('connecting')
-      setActiveSession((prev) => (prev ? { ...prev, sessionId: nextSessionId } : null))
+      sessionPoolRef.current.open({
+        sessionId: nextSessionId,
+        deviceId: sess.deviceId,
+        session: nextConfig,
+        runtime: nextRuntime,
+      })
+      transitionSessionFsm(REMOTE_SESSION_STATES.REQUESTING, { sessionId: nextSessionId })
+      syncActiveSlotToUi()
       signalingRef.current.send({
         type: 'session:request',
         sessionId: nextSessionId,
@@ -3539,7 +4469,7 @@ export const AppProvider: React.FC<{
     } else {
       pushToast('warning', '当前信令未就绪，请检查网络连接后重试')
     }
-  }, [pushToast])
+  }, [createControllerSlotRuntime, pushToast, syncActiveSlotToUi, teardownControllerSlot, transitionSessionFsm])
 
   const toggleHostPrivacyScreen = useCallback(
     (mode: RemoteSessionConfig['privacyMode'], screensaverPreset?: string, customWallpaper?: string) => {
@@ -3664,7 +4594,7 @@ export const AppProvider: React.FC<{
           (sess.quality === 'original' ? 50 : sess.quality === 'speed' ? 4 : 16)
         const colorMode = opts?.colorMode ?? sess.colorMode
         const hdr = opts?.hdrEnabled ?? sess.hdrEnabled
-        const direct = openDirectMediaTransport(sess.sessionId)
+        const direct = openDirectMediaTransport(sess.sessionId, sess.highSpeedTransit)
         const res = await requestRemoteRpc<{ ok?: boolean; error?: string }>(
           sess.remoteClientId,
           'system:start_native_media',
@@ -3677,6 +4607,7 @@ export const AppProvider: React.FC<{
             bitrate: Math.round(targetMbps * 1_000_000),
             colorMode,
             hdr,
+            showsCursor: shouldCaptureHostCursor(sess),
             directMediaWsUrl: direct?.hostWsUrl,
           }
         )
@@ -3685,11 +4616,10 @@ export const AppProvider: React.FC<{
             nativeEngineEnabled: true,
             nativeCodec: hdr || colorMode === 'trueColor' ? 'hevc' : codec,
             nativeDirectMedia: Boolean(direct?.hostWsUrl),
-            transportPath: 'native-hw',
           })
           pushToast(
             'success',
-            `已启用被控端原生引擎 (${hdr ? 'HEVC 10-bit HDR' : colorMode === 'trueColor' ? 'HEVC 4:4:4 真彩' : codec.toUpperCase()}${direct?.hostWsUrl ? ' · 二进制直连' : ''})`
+            `已启用被控端原生引擎 (${hdr ? 'HEVC 10-bit HDR' : colorMode === 'trueColor' ? 'HEVC 4:4:4 真彩' : codec.toUpperCase()}${direct?.hostWsUrl ? ' · 二进制中转' : ''})`
           )
         } else {
           closeDirectMediaTransport()
@@ -3701,7 +4631,7 @@ export const AppProvider: React.FC<{
         updateSession({
           nativeEngineEnabled: false,
           nativeDirectMedia: false,
-          transportPath: sess.highSpeedTransit ? 'relay-tcp' : 'p2p-lan',
+          transportPath: rtcRef.current?.getTransportPath() || sess.transportPath,
         })
         pushToast('info', '已切回标准 WebRTC 流媒体通道')
       }
@@ -3737,6 +4667,8 @@ export const AppProvider: React.FC<{
       quality?: VideoQuality
       followHost?: boolean
       switchHostDisplay?: boolean
+      useMobileVirtualDisplay?: boolean
+      hiDPI?: boolean
     }) => {
       if (activeSession?.isLoopback) {
         await rtcRef.current?.applyHostStreamConstraints(opts)
@@ -3744,18 +4676,103 @@ export const AppProvider: React.FC<{
         return
       }
       if (activeSession?.remoteClientId) {
+        let effectiveOpts = { ...opts }
+        const mobileController = detectMobileController()
+        const wantsMobileAdapt =
+          Boolean(opts.useMobileVirtualDisplay) ||
+          (mobileController &&
+            Boolean(opts.switchHostDisplay) &&
+            (activeSession.resolutionMode === 'controller' || Boolean(opts.width && opts.height)))
+
+        if (wantsMobileAdapt) {
+          const dpr = Math.max(1, Number(window.devicePixelRatio || 1))
+          const coarse = Boolean(window.matchMedia?.('(pointer: coarse)')?.matches)
+          const cssW = Number(window.visualViewport?.width || window.innerWidth || 1280)
+          const cssH = Number(window.visualViewport?.height || window.innerHeight || 720)
+          const spec = computeMobileControllerDisplaySpec({
+            cssWidth: cssW,
+            cssHeight: cssH,
+            dpr,
+            hiDPI: opts.hiDPI !== false,
+            coarsePointer: coarse,
+          })
+
+          let createdVirtualId: number | null = null
+          if (activeSession.deviceOs === 'macos') {
+            if (activeVirtualDisplayIdRef.current !== null) {
+              const oldId = activeVirtualDisplayIdRef.current
+              activeVirtualDisplayIdRef.current = null
+              const curSlot = sessionPoolRef.current.get(activeSession.sessionId)
+              if (curSlot) curSlot.runtime.virtualDisplayId = null
+              await signalingRef.current
+                ?.requestRpc(activeSession.remoteClientId, 'system:remove_virtual_display', { displayId: oldId })
+                .catch(() => {})
+            }
+            const vd = await signalingRef.current
+              ?.requestRpc<{ ok?: boolean; displayId?: number; pixelWidth?: number; pixelHeight?: number }>(
+                activeSession.remoteClientId,
+                'system:create_virtual_display',
+                {
+                  width: spec.logicalWidth,
+                  height: spec.logicalHeight,
+                  refreshRate: opts.fps || activeSession.fps || 60,
+                  hiDPI: spec.hiDPI,
+                }
+              )
+              .catch(() => null)
+            if (vd?.ok && vd.displayId) {
+              createdVirtualId = vd.displayId
+              activeVirtualDisplayIdRef.current = vd.displayId
+              const curSlot = sessionPoolRef.current.get(activeSession.sessionId)
+              if (curSlot) curSlot.runtime.virtualDisplayId = vd.displayId
+              const outW = Number(vd.pixelWidth || spec.pixelWidth)
+              const outH = Number(vd.pixelHeight || spec.pixelHeight)
+              effectiveOpts = {
+                ...effectiveOpts,
+                width: outW,
+                height: outH,
+                switchHostDisplay: false,
+                followHost: false,
+              }
+              updateSession({ customResolution: `${spec.logicalWidth}×${spec.logicalHeight}` })
+              pushToast(
+                'success',
+                `已为移动端创建${spec.orientation === 'portrait' ? '竖屏' : '横屏'}适配虚拟屏 (${spec.logicalWidth}×${spec.logicalHeight}${spec.hiDPI ? ' HiDPI' : ''})`
+              )
+            }
+          }
+
+          if (!createdVirtualId) {
+            const matched = pickClosestDisplayMode(remoteDisplayModes, spec.logicalWidth, spec.logicalHeight)
+            if (matched) {
+              effectiveOpts = {
+                ...effectiveOpts,
+                width: matched.width,
+                height: matched.height,
+              }
+              updateSession({ customResolution: `${matched.width}×${matched.height}` })
+            }
+          }
+        }
+
         rtcRef.current?.sendControl({
           type: 'stream:reconfigure',
-          ...opts,
+          ...effectiveOpts,
         })
         if (activeSession.nativeEngineEnabled) {
-          const bitrate = opts.maxBitrateMbps ? Math.round(opts.maxBitrateMbps * 1_000_000) : undefined
+          const bitrate = effectiveOpts.maxBitrateMbps ? Math.round(effectiveOpts.maxBitrateMbps * 1_000_000) : undefined
           // Live hot bitrate/FPS update without restarting capture session
-          if (!opts.width && !opts.height && !opts.followHost && !opts.switchHostDisplay && (bitrate || opts.fps)) {
+          if (
+            !effectiveOpts.width &&
+            !effectiveOpts.height &&
+            !effectiveOpts.followHost &&
+            !effectiveOpts.switchHostDisplay &&
+            (bitrate || effectiveOpts.fps)
+          ) {
             const reconf = await requestRemoteRpc<{ ok?: boolean }>(
               activeSession.remoteClientId,
               'system:reconfigure_native_media',
-              { bitrate, fps: opts.fps }
+              { bitrate, fps: effectiveOpts.fps }
             ).catch(() => null)
             if (reconf?.ok) {
               pushToast('success', '已实时热更新原生硬编目标码率/帧率')
@@ -3763,31 +4780,35 @@ export const AppProvider: React.FC<{
             }
           }
           const resMode = activeSession.resolutionMode ?? 'controlled'
-          const followHost = Boolean(opts.followHost || (!opts.width && !opts.height && resMode === 'controlled'))
+          const followHost = Boolean(
+            effectiveOpts.followHost || (!effectiveOpts.width && !effectiveOpts.height && resMode === 'controlled')
+          )
           const phys = getPhysicalCaptureSize(3840, 2160)
           const [wStr, hStr] = (activeSession.customResolution || '').split(/[×x]/)
           const targetW =
             followHost
               ? undefined
-              : opts.width || (resMode === 'controller' ? phys.width : Number(wStr) || undefined)
+              : effectiveOpts.width || (resMode === 'controller' ? phys.width : Number(wStr) || undefined)
           const targetH =
             followHost
               ? undefined
-              : opts.height || (resMode === 'controller' ? phys.height : Number(hStr) || undefined)
+              : effectiveOpts.height || (resMode === 'controller' ? phys.height : Number(hStr) || undefined)
           const targetMbps =
-            opts.maxBitrateMbps ||
+            effectiveOpts.maxBitrateMbps ||
             activeSession.customBitrateMbps ||
             (activeSession.quality === 'original' ? 50 : activeSession.quality === 'speed' ? 4 : 16)
-          const direct = openDirectMediaTransport(activeSession.sessionId)
+          const direct = openDirectMediaTransport(activeSession.sessionId, activeSession.highSpeedTransit)
           await requestRemoteRpc(activeSession.remoteClientId, 'system:start_native_media', {
+            displayId: activeVirtualDisplayIdRef.current || undefined,
             codec: activeSession.hdrEnabled || activeSession.colorMode === 'trueColor' ? 'hevc' : activeSession.nativeCodec || 'h264',
-            fps: opts.fps || activeSession.fps || 60,
+            fps: effectiveOpts.fps || activeSession.fps || 60,
             followHost,
             width: targetW,
             height: targetH,
             bitrate: Math.round(targetMbps * 1_000_000),
             colorMode: activeSession.colorMode || 'normal',
             hdr: Boolean(activeSession.hdrEnabled),
+            showsCursor: shouldCaptureHostCursor(activeSession),
             directMediaWsUrl: direct?.hostWsUrl,
           })
             .then((nm: any) => {
@@ -3808,8 +4829,10 @@ export const AppProvider: React.FC<{
       activeSession?.colorMode,
       activeSession?.customBitrateMbps,
       activeSession?.customResolution,
+      activeSession?.deviceOs,
       activeSession?.fps,
       activeSession?.hdrEnabled,
+      activeSession?.highSpeedTransit,
       activeSession?.isLoopback,
       activeSession?.nativeCodec,
       activeSession?.nativeEngineEnabled,
@@ -3819,6 +4842,7 @@ export const AppProvider: React.FC<{
       closeDirectMediaTransport,
       openDirectMediaTransport,
       pushToast,
+      remoteDisplayModes,
       requestRemoteRpc,
       updateSession,
     ]
@@ -3861,62 +4885,41 @@ export const AppProvider: React.FC<{
     }
   }, [activeSession?.isLoopback, activeSession?.remoteClientId, pushToast])
 
+  const closeSessionById = useCallback(
+    (targetSessionId: string) => {
+      const pool = sessionPoolRef.current
+      const targetSlot = pool.get(targetSessionId)
+      const devName = targetSlot?.session.deviceName || ''
+      const autoLock = Boolean(targetSlot?.session.autoLockOnDisconnect)
+      teardownControllerSlot(targetSessionId, {
+        sendRemoteClose: true,
+        reason: 'user_close',
+        toastMessage: devName
+          ? autoLock
+            ? `已断开「${devName}」，被控端已自动锁屏`
+            : `已断开与「${devName}」的远程连接`
+          : undefined,
+        toastType: 'info',
+      })
+    },
+    [teardownControllerSlot]
+  )
+
   const closeSession = useCallback(() => {
-    closeSessionFsm('user_close')
-    window.easyRemoteNative?.setWindowContentProtection?.(false).catch(() => {})
-    setRemoteCaptureUntrusted(false)
-    setRemoteControlUntrusted(false)
-    setRemoteCursor(null)
-    setActiveSession((prev) => {
-      if (prev?.remoteClientId) {
-        if (activeVirtualDisplayIdRef.current !== null) {
-          const vId = activeVirtualDisplayIdRef.current
-          activeVirtualDisplayIdRef.current = null
-          signalingRef.current
-            ?.requestRpc(prev.remoteClientId, 'system:remove_virtual_display', { displayId: vId })
-            .catch(() => {})
-        }
-        if (prev.privacyMode !== 'off') {
-          signalingRef.current
-            ?.requestRpc(prev.remoteClientId, 'system:privacy_screen', { mode: 'off' })
-            .catch(() => {})
-        }
-        if (prev.remoteMute) {
-          signalingRef.current
-            ?.requestRpc(prev.remoteClientId, 'system:mute', { muted: false })
-            .catch(() => {})
-        }
-        if (prev.autoLockOnDisconnect) {
-          rtcRef.current?.sendControl({ type: 'SimpleAction.lockScreen' })
-        }
-        signalingRef.current?.send({
-          type: 'session:close',
-          toClientId: prev.remoteClientId,
-          sessionId: prev.sessionId,
-          lockHost: Boolean(prev.autoLockOnDisconnect),
-        })
-      }
-      closeDirectMediaTransport()
-      rtcRef.current?.cleanup()
-      setLiveMediaStream(null)
-      setRelayFrame(null)
-      setLiveStats(null)
-      if (prev?.autoLockOnDisconnect) {
-        pushToast('info', `已断开「${prev.deviceName}」，被控端已自动锁屏`)
-      } else if (prev) {
-        pushToast('info', `已断开与「${prev.deviceName}」的远程连接`)
-      }
-      return null
-    })
-  }, [closeDirectMediaTransport, pushToast])
+    const sid = sessionPoolRef.current.activeSessionId
+    if (!sid) return
+    closeSessionById(sid)
+  }, [closeSessionById])
 
   const minimizeSession = useCallback(() => {
-    setActiveSession((prev) => (prev ? { ...prev, minimized: true } : null))
-  }, [])
+    const sid = sessionPoolRef.current.activeSessionId
+    if (sid) updateControllerSlotSession(sid, { minimized: true })
+  }, [updateControllerSlotSession])
 
   const restoreSession = useCallback(() => {
-    setActiveSession((prev) => (prev ? { ...prev, minimized: false } : null))
-  }, [])
+    const sid = sessionPoolRef.current.activeSessionId
+    if (sid) updateControllerSlotSession(sid, { minimized: false })
+  }, [updateControllerSlotSession])
 
   const renameDevice = useCallback(
     (deviceId: string, newName: string) => {
@@ -4618,7 +5621,10 @@ export const AppProvider: React.FC<{
           setStunProbeResults(res.servers)
           if (Array.isArray(res.recommendedUrls) && res.recommendedUrls.length > 0) {
             preferredStunUrlsRef.current = res.recommendedUrls
-            rtcRef.current?.setPreferredStunServers(res.recommendedUrls)
+            for (const slot of sessionPoolRef.current.list()) {
+              slot.runtime.rtc.setPreferredStunServers(res.recommendedUrls)
+            }
+            hostRtcRef.current?.setPreferredStunServers(res.recommendedUrls)
             if (!silent) {
               const top = res.servers.find((s) => s.selected)
               pushToast(
@@ -4672,15 +5678,24 @@ export const AppProvider: React.FC<{
         relayFrame,
         liveStats,
         connectionState,
+        reconnectOverlay,
         reconnectActiveSession,
         remoteCursor,
         toggleNativeMediaEngine,
         toggleControllerMic,
         kickRemoteDevice,
         remoteControlUntrusted,
-        dismissRemoteUntrusted: () => setRemoteControlUntrusted(false),
+        dismissRemoteUntrusted: () => {
+          const slot = sessionPoolRef.current.getActive()
+          if (slot) slot.runtime.remoteControlUntrusted = false
+          setRemoteControlUntrusted(false)
+        },
         remoteCaptureUntrusted,
-        dismissRemoteCaptureUntrusted: () => setRemoteCaptureUntrusted(false),
+        dismissRemoteCaptureUntrusted: () => {
+          const slot = sessionPoolRef.current.getActive()
+          if (slot) slot.runtime.remoteCaptureUntrusted = false
+          setRemoteCaptureUntrusted(false)
+        },
         remoteDisplayModes,
         reconfigureRemoteStream,
         switchTransportMode,
@@ -4746,10 +5761,13 @@ export const AppProvider: React.FC<{
         flipSecondScreenOrientation,
         setSecondScreenScaleMode,
         activeSession,
+        openSessions,
         startSession,
         connectByAssistCode,
+        switchActiveSession,
         updateSession,
         closeSession,
+        closeSessionById,
         minimizeSession,
         restoreSession,
         renameDevice,

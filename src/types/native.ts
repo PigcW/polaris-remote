@@ -142,7 +142,7 @@ export interface EasyRemoteNativeBridge {
   startNativeMediaStream: (opts: Record<string, any>) => Promise<{ ok: boolean; streamId?: string; error?: string }>
   stopNativeMediaStream: (streamId: string) => Promise<{ ok: boolean }>
   requestNativeKeyframe: (streamId: string) => Promise<{ ok: boolean }>
-  reconfigureNativeMediaStream?: (streamId: string, opts: { bitrate?: number; fps?: number; width?: number; height?: number; displayId?: number }) => Promise<{ ok: boolean }>
+  reconfigureNativeMediaStream?: (streamId: string, opts: { bitrate?: number; fps?: number; width?: number; height?: number; displayId?: number; showsCursor?: boolean }) => Promise<{ ok: boolean }>
   setCloseAction?: (action: 'hide' | 'quit') => Promise<{ ok: boolean }>
   setAutoStart?: (enabled: boolean) => Promise<{ ok: boolean }>
   openPath?: (dirPath: string) => Promise<{ ok: boolean; path?: string; error?: string }>
@@ -439,6 +439,16 @@ export interface EasyRemoteNativeBridge {
   onRemotePortClosed: (cb: (payload: { connId: string }) => void) => () => void
   setPreventSleep: (enabled: boolean) => Promise<{ ok: boolean; active: boolean }>
   lockScreen: () => Promise<{ ok: boolean }>
+  getDaemonStatus?: () => Promise<{
+    ok: boolean
+    platform: string
+    label: string
+    plistPath: string
+    installed: boolean
+    running: boolean
+    pid?: number | null
+    lastExitCode?: number | null
+  }>
   getLocalActionToken?: () => Promise<{ ok: boolean; token?: string; error?: string }>
   updateGetState?: () => Promise<{ ok: boolean; update?: UpdateViewModel; error?: string }>
   updateCheck?: (opts?: { endpoint?: string; trigger?: 'manual' | 'launch' | 'timer' }) => Promise<{ ok: boolean; result?: string; update?: UpdateViewModel; error?: string }>

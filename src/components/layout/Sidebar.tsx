@@ -34,9 +34,12 @@ export const Sidebar: React.FC = () => {
   } = useApp()
   const [collapsed, setCollapsed] = useState(() => {
     try {
-      return localStorage.getItem(SIDEBAR_COLLAPSE_KEY) === '1'
+      const saved = localStorage.getItem(SIDEBAR_COLLAPSE_KEY)
+      if (saved === '1') return true
+      if (typeof window !== 'undefined' && window.innerWidth < 768) return true
+      return saved === '1'
     } catch {
-      return false
+      return typeof window !== 'undefined' ? window.innerWidth < 768 : false
     }
   })
   const [qrOpen, setQrOpen] = useState(false)
