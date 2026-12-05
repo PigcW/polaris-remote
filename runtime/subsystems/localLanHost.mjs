@@ -180,16 +180,60 @@ export class LocalLanHost {
     }
   }
 
+  sanitizePeer(meta) {
+    if (!meta || typeof meta !== 'object') return null
+    const { ws: _dropWs, assistCode: _dropAssist, ...safe } = meta
+    return safe
+  }
+
   getPeersSnapshot() {
-    return Array.from(this.wsPeers.values()).map(({ meta }) => ({
-      ...meta,
-      status: meta.status || 'online',
-    }))
+    return Array.from(this.wsPeers.values())
+      .filter(({ meta }) => meta && !meta.ephemeral)
+      .map(({ meta }) => ({
+        ...this.sanitizePeer(meta),
+        status: meta.status || 'online',
+      }))
+  }
+
+  getPrimaryHostPeer() {
+    const entries = Array.from(this.wsPeers.values()).filter(({ meta }) => meta && !meta.ephemeral)
+    const loopbackElectron = entries.find(
+      ({ meta }) => (meta.ip === '127.0.0.1' || meta.ip === '::1') && meta.runtime === 'electron'
+    )
+    const anyElectron = entries.find(({ meta }) => meta.runtime === 'electron')
+    const picked = (loopbackElectron || anyElectron || entries[0])?.meta
+    if (picked) {
+      return {
+        clientId: picked.clientId,
+        name: picked.name || this.deviceName,
+        publicKeyHex: picked.publicKeyHex || this.publicKeyHex,
+        fingerprint: picked.fingerprint || this.fingerprint,
+        workspaceId: picked.workspaceId || this.workspaceId,
+      }
+    }
+    return {
+      clientId: '',
+      name: this.deviceName,
+      publicKeyHex: this.publicKeyHex,
+      fingerprint: this.fingerprint,
+      workspaceId: this.workspaceId,
+    }
+  }
+
+  findPeerByCodeId(codeId) {
+    const clean = String(codeId || '').replace(/\s+/g, '')
+    if (!clean) return null
+    for (const entry of this.wsPeers.values()) {
+      if (String(entry.meta?.codeId || '').replace(/\s+/g, '') === clean) {
+        return entry
+      }
+    }
+    return null
   }
 
   broadcastPeers() {
     const peers = this.getPeersSnapshot()
-    const payload = JSON.stringify({ type: 'peers', peers })
+    const payload = JSON.stringify({ type: 'peers:list', peers, offlineDevices: [] })
     for (const { ws } of this.wsPeers.values()) {
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(payload)
@@ -204,51 +248,117 @@ export class LocalLanHost {
     return true
   }
 
-  handleWsMessage(clientId, msg) {
+  handleWsMessage(ws, remoteIp, getClientId, setClientId, fallbackId, msg) {
     if (!msg || typeof msg !== 'object') return
     if (msg.type === 'ping') {
-      const sender = this.wsPeers.get(clientId)
-      if (sender && sender.ws.readyState === WebSocket.OPEN) {
-        sender.ws.send(JSON.stringify({ type: 'pong', ts: msg.ts || Date.now() }))
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'pong', ts: msg.ts || Date.now(), serverTime: Date.now() }))
       }
       return
     }
     if (msg.type === 'register') {
-      const entry = this.wsPeers.get(clientId)
-      if (!entry) return
-      entry.meta = {
-        clientId,
+      const prevId = getClientId()
+      const nextId = String(msg.clientId || '').trim() || fallbackId
+      if (prevId && prevId !== nextId && this.wsPeers.get(prevId)?.ws === ws) {
+        this.wsPeers.delete(prevId)
+      }
+      setClientId(nextId)
+      const existing = this.wsPeers.get(nextId)?.meta
+      const meta = {
+        clientId: nextId,
+        codeId: String(msg.codeId || ''),
         name: String(msg.name || this.deviceName).slice(0, 64),
         os: String(msg.os || 'macos'),
-        codeId: String(msg.codeId || ''),
+        runtime: String(msg.runtime || 'electron'),
+        ephemeral: Boolean(msg.ephemeral),
         accountId: String(msg.accountId || ''),
         allowSameAccountControl: msg.allowSameAccountControl !== false,
-        macAddress: String(msg.macAddress || ''),
-        publicKeyHex: String(msg.publicKeyHex || ''),
-        fingerprint: String(msg.fingerprint || ''),
-        workspaceId: String(msg.workspaceId || ''),
+        macAddress: String(msg.macAddress || existing?.macAddress || ''),
+        publicKeyHex: String(msg.publicKeyHex || '').trim().toLowerCase(),
+        fingerprint: String(msg.fingerprint || '').trim(),
+        workspaceId: String(msg.workspaceId || '').trim(),
         directEndpoints: Array.isArray(msg.directEndpoints) ? msg.directEndpoints : [],
-        runtime: String(msg.runtime || 'electron'),
+        allowAssist: Boolean(msg.allowAssist),
+        assistCode: String(msg.assistCode || ''),
         capabilities: msg.capabilities || {},
+        abilityMap: msg.abilityMap || null,
         specs: msg.specs || {},
         monitors: Array.isArray(msg.monitors) ? msg.monitors : [],
-        ip: entry.meta?.ip || '127.0.0.1',
-        status: 'online',
+        ip: remoteIp || '127.0.0.1',
+        status: existing?.status || 'online',
+        connectedAt: existing?.connectedAt || Date.now(),
       }
-      entry.ws.send(JSON.stringify({ type: 'registered', clientId }))
-      this.broadcastPeers()
+      this.wsPeers.set(nextId, { ws, meta })
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'registered', peer: this.sanitizePeer(meta) }))
+      }
+      if (meta.ephemeral) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'peers:list', peers: this.getPeersSnapshot(), offlineDevices: [] }))
+        }
+      } else {
+        this.broadcastPeers()
+      }
+      return
+    }
+
+    const currentClientId = getClientId()
+    const sender = currentClientId ? this.wsPeers.get(currentClientId) : null
+    if (!sender) return
+
+    if (msg.type === 'update_peer') {
+      if (typeof msg.name === 'string') sender.meta.name = msg.name.slice(0, 64)
+      if (typeof msg.accountId === 'string') sender.meta.accountId = msg.accountId.trim()
+      if (typeof msg.macAddress === 'string') sender.meta.macAddress = msg.macAddress
+      if (typeof msg.allowSameAccountControl === 'boolean') {
+        sender.meta.allowSameAccountControl = msg.allowSameAccountControl
+      }
+      if (typeof msg.allowAssist === 'boolean') sender.meta.allowAssist = msg.allowAssist
+      if (typeof msg.assistCode === 'string') sender.meta.assistCode = msg.assistCode
+      if (typeof msg.status === 'string') sender.meta.status = msg.status
+      if (Array.isArray(msg.monitors)) sender.meta.monitors = msg.monitors
+      if (msg.abilityMap) sender.meta.abilityMap = msg.abilityMap
+      if (typeof msg.publicKeyHex === 'string' && msg.publicKeyHex.trim()) {
+        sender.meta.publicKeyHex = msg.publicKeyHex.trim().toLowerCase()
+      }
+      if (typeof msg.fingerprint === 'string' && msg.fingerprint.trim()) {
+        sender.meta.fingerprint = msg.fingerprint.trim()
+      }
+      if (typeof msg.workspaceId === 'string') sender.meta.workspaceId = msg.workspaceId.trim()
+      if (Array.isArray(msg.directEndpoints)) sender.meta.directEndpoints = msg.directEndpoints
+      if (!sender.meta.ephemeral) this.broadcastPeers()
       return
     }
 
     if (msg.type === 'session:request') {
-      const sender = this.wsPeers.get(clientId)
-      const target = this.wsPeers.get(String(msg.toClientId || ''))
-      if (!sender || !target) {
-        this.forwardToPeer(clientId, {
-          type: 'session:reject',
-          sessionId: msg.sessionId,
-          message: '目标设备当前不在线',
-        })
+      const target =
+        (msg.targetClientId && this.wsPeers.get(String(msg.targetClientId))) ||
+        (msg.toClientId && this.wsPeers.get(String(msg.toClientId))) ||
+        (msg.targetCodeId && this.findPeerByCodeId(msg.targetCodeId))
+      if (!target) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'session:error',
+              sessionId: msg.sessionId,
+              code: 'TARGET_OFFLINE',
+              message: '目标设备不在线或设备 ID 不存在',
+            })
+          )
+        }
+        return
+      }
+      if (target.meta.clientId === sender.meta.clientId) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'session:error',
+              sessionId: msg.sessionId,
+              code: 'SELF_CONNECTION_FORBIDDEN',
+              message: '不能远控当前本机设备，请选择其他在线设备',
+            })
+          )
+        }
         return
       }
       const sameAccount = Boolean(
@@ -259,29 +369,122 @@ export class LocalLanHost {
           target.meta.workspaceId &&
           sender.meta.workspaceId === target.meta.workspaceId
       )
+      if (sameAccount && target.meta.allowSameAccountControl === false) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'session:error',
+              sessionId: msg.sessionId,
+              code: 'SAME_ACCOUNT_CONTROL_DISABLED',
+              message: '被控端已关闭「允许同账号免确认控制本设备」',
+            })
+          )
+        }
+        return
+      }
+
+      const bypassCodeForSameAccount = Boolean(
+        msg.requireCode && sameAccount && target.meta.allowSameAccountControl !== false && !msg.assistCode
+      )
+      const bypassCodeForWorkspace = Boolean(
+        msg.requireCode && sameWorkspace && msg.peerAuth?.publicKeyHex && !msg.assistCode
+      )
+
+      if (msg.requireCode && !bypassCodeForSameAccount && !bypassCodeForWorkspace) {
+        if (!target.meta.allowAssist) {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'session:error',
+                sessionId: msg.sessionId,
+                code: 'ASSIST_DISABLED',
+                message: '被控端未开启「允许他人远程协助」',
+              })
+            )
+          }
+          return
+        }
+        if (
+          target.meta.assistCode &&
+          String(msg.assistCode || '').toUpperCase() !== target.meta.assistCode.toUpperCase()
+        ) {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'session:error',
+                sessionId: msg.sessionId,
+                code: 'INVALID_CODE',
+                message: '设备验证码错误，请核对后重试',
+              })
+            )
+          }
+          return
+        }
+      }
+
+      const matchedCode = Boolean(
+        msg.requireCode &&
+          !bypassCodeForSameAccount &&
+          !bypassCodeForWorkspace &&
+          target.meta.assistCode &&
+          String(msg.assistCode || '').toUpperCase() === target.meta.assistCode.toUpperCase()
+      )
+      const autoAccept = Boolean((sameAccount && target.meta.allowSameAccountControl !== false) || matchedCode)
+      const reason = sameAccount
+        ? 'same_account'
+        : matchedCode
+          ? 'assist_code'
+          : sameWorkspace
+            ? 'workspace_ca'
+            : 'confirmation'
+
       this.forwardToPeer(target.meta.clientId, {
         type: 'session:incoming',
         sessionId: msg.sessionId,
-        fromClientId: clientId,
+        fromClientId: sender.meta.clientId,
         fromName: sender.meta.name || msg.fromName || 'Polaris Peer',
         fromOs: sender.meta.os || msg.fromOs || 'macos',
         fromAccountId: sender.meta.accountId || '',
         fromPublicKeyHex: sender.meta.publicKeyHex || msg.peerAuth?.publicKeyHex || '',
         fromFingerprint: sender.meta.fingerprint || msg.peerAuth?.fingerprint || '',
         fromWorkspaceId: sender.meta.workspaceId || '',
+        sameWorkspace,
         peerAuth: msg.peerAuth || null,
         mode: msg.mode || 'control',
         sameAccount,
-        autoAccept: Boolean(sameAccount || sameWorkspace),
+        autoAccept,
         isLanDirect: true,
-        reason: msg.reason || 'confirmation',
+        reason,
       })
       return
     }
 
+    if (msg.type === 'session:accept' && msg.sessionId) {
+      sender.meta.status = 'controlled'
+      if (!sender.meta.ephemeral) this.broadcastPeers()
+    } else if (msg.type === 'session:close' && msg.sessionId) {
+      sender.meta.status = 'online'
+      if (msg.toClientId) {
+        const peer = this.wsPeers.get(String(msg.toClientId))
+        if (peer && peer.meta.status === 'controlled') peer.meta.status = 'online'
+      }
+      if (!sender.meta.ephemeral) this.broadcastPeers()
+    }
+
     if (msg.toClientId) {
-      const forwarded = { ...msg, fromClientId: clientId }
-      this.forwardToPeer(msg.toClientId, forwarded)
+      const forwarded = { ...msg, fromClientId: currentClientId }
+      const delivered = this.forwardToPeer(msg.toClientId, forwarded)
+      if (!delivered && msg.type === 'channel:rpc' && msg.requestId && ws.readyState === WebSocket.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type: 'channel:rpc_response',
+            requestId: msg.requestId,
+            fromClientId: msg.toClientId,
+            ok: false,
+            error: '对端设备已离线',
+          })
+        )
+      }
     }
   }
 
@@ -314,10 +517,11 @@ export class LocalLanHost {
             }
             const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${candidate || 9446}`)
             if (req.method === 'GET' && reqUrl.pathname === '/health') {
+              const effectivePort = this.port || 9446
               sendJson(res, 200, {
                 ok: true,
                 service: 'polaris-local-lan',
-                port: this.port,
+                port: effectivePort,
                 hostname: os.hostname(),
                 deviceName: this.deviceName,
                 os: this.osName,
@@ -327,7 +531,12 @@ export class LocalLanHost {
                 accountId: this.accountId,
                 allowLanDiscovery: this.allowLanDiscovery,
                 lanIps: this.getLanIps(),
-                clients: this.wsPeers.size,
+                directEndpoints: collectDirectConnectEndpoints({
+                  port: effectivePort,
+                  interfaces: os.networkInterfaces(),
+                }),
+                hostPeer: this.getPrimaryHostPeer(),
+                clients: this.getPeersSnapshot().length,
               })
               return
             }
@@ -399,28 +608,50 @@ export class LocalLanHost {
 
           const wss = new WebSocketServer({ server: srv })
           wss.on('connection', (ws, req) => {
-            const clientId = `lan_${crypto.randomBytes(6).toString('hex')}`
+            const fallbackId = `lan_${crypto.randomBytes(6).toString('hex')}`
             const remoteIp = String(req.socket?.remoteAddress || '').replace(/^::ffff:/, '') || '127.0.0.1'
-            this.wsPeers.set(clientId, {
-              ws,
-              meta: { clientId, name: 'Polaris Peer', ip: remoteIp, status: 'online' },
-            })
+            let currentClientId = ''
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  type: 'welcome',
+                  serverTime: Date.now(),
+                  lanIps: this.getLanIps(),
+                  port: this.port || 9446,
+                  turnAvailable: false,
+                })
+              )
+            }
             ws.on('message', (buf, isBinary) => {
               if (isBinary) return
               try {
                 const msg = JSON.parse(buf.toString('utf8'))
-                this.handleWsMessage(clientId, msg)
+                this.handleWsMessage(
+                  ws,
+                  remoteIp,
+                  () => currentClientId,
+                  (id) => {
+                    currentClientId = id
+                  },
+                  fallbackId,
+                  msg
+                )
               } catch {
                 // ignore malformed JSON
               }
             })
-            ws.on('close', () => {
-              this.wsPeers.delete(clientId)
-              this.broadcastPeers()
-            })
-            ws.on('error', () => {
-              this.wsPeers.delete(clientId)
-            })
+            const cleanupSocket = () => {
+              if (!currentClientId) return
+              const cur = this.wsPeers.get(currentClientId)
+              if (cur && cur.ws === ws) {
+                this.wsPeers.delete(currentClientId)
+                if (!cur.meta?.ephemeral) {
+                  this.broadcastPeers()
+                }
+              }
+            }
+            ws.on('close', cleanupSocket)
+            ws.on('error', cleanupSocket)
           })
 
           srv.once('error', (err) => {
@@ -483,7 +714,7 @@ export class LocalLanHost {
             JSON.stringify({
               type: 'easyremote:beacon',
               service: 'easyremote-signaling',
-              version: '1.0.8',
+              version: '1.0.9',
               hostname: os.hostname(),
               deviceName: this.deviceName,
               os: this.osName,

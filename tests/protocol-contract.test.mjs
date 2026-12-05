@@ -2707,6 +2707,132 @@ async function testAirDropLanHostAndUnifiedMesh(tempHome) {
       deviceOs: 'macos',
     })
     assert.equal(replay.ok, false, 'Consumed pairing code must reject replay attempts')
+
+    // 3b. Live 2-peer WebSocket signaling parity (welcome, peers:list, /health hostPeer, session:request -> accept, WebRTC/RPC forwarding, TARGET_OFFLINE)
+    const wsUrl = `ws://127.0.0.1:${lanHost.port}`
+    const hostClient = await openWs(wsUrl)
+    const ctrlClient = await openWs(wsUrl)
+    try {
+      await sleep(80)
+      assert.ok(hostClient.messages.some((m) => m.type === WS_TYPES.WELCOME))
+      assert.ok(ctrlClient.messages.some((m) => m.type === WS_TYPES.WELCOME))
+
+      hostClient.ws.send(
+        JSON.stringify({
+          type: WS_TYPES.REGISTER,
+          clientId: 'er_lan_host_1',
+          codeId: '501001001',
+          name: 'StudioMac-Test',
+          os: 'macos',
+          runtime: 'electron',
+          publicKeyHex: hostId.publicKeyHex,
+          fingerprint: hostId.fingerprint,
+          workspaceId: ws.workspaceId,
+        })
+      )
+      ctrlClient.ws.send(
+        JSON.stringify({
+          type: WS_TYPES.REGISTER,
+          clientId: 'er_lan_ctrl_2',
+          codeId: '502002002',
+          name: 'MacBook-Peer',
+          os: 'macos',
+          runtime: 'electron',
+          publicKeyHex: peerId.publicKeyHex,
+          fingerprint: peerId.fingerprint,
+          workspaceId: ws.workspaceId,
+        })
+      )
+      await sleep(120)
+
+      assert.ok(hostClient.messages.some((m) => m.type === WS_TYPES.REGISTERED && m.peer?.clientId === 'er_lan_host_1'))
+      assert.ok(ctrlClient.messages.some((m) => m.type === WS_TYPES.REGISTERED && m.peer?.clientId === 'er_lan_ctrl_2'))
+
+      const latestCtrlPeers = [...ctrlClient.messages].reverse().find((m) => m.type === WS_TYPES.PEERS_LIST)
+      assert.ok(latestCtrlPeers, 'Expected controller to receive peers:list')
+      assert.ok(latestCtrlPeers.peers.some((p) => p.clientId === 'er_lan_host_1'))
+      assert.ok(latestCtrlPeers.peers.some((p) => p.clientId === 'er_lan_ctrl_2'))
+
+      const healthAfterReg = await (await fetch(`http://127.0.0.1:${lanHost.port}/health`)).json()
+      assert.equal(healthAfterReg.hostPeer?.clientId, 'er_lan_host_1')
+      assert.ok(Array.isArray(healthAfterReg.directEndpoints))
+
+      ctrlClient.ws.send(
+        JSON.stringify({
+          type: WS_TYPES.SESSION_REQUEST,
+          sessionId: 'lan_sess_1',
+          targetClientId: 'er_lan_host_1',
+          mode: 'control',
+          requireCode: false,
+        })
+      )
+      await sleep(80)
+      const incoming = hostClient.messages.find((m) => m.type === WS_TYPES.SESSION_INCOMING && m.sessionId === 'lan_sess_1')
+      assert.ok(incoming, 'Expected hostClient to receive session:incoming')
+      assert.equal(incoming.fromClientId, 'er_lan_ctrl_2')
+      assert.equal(incoming.isLanDirect, true)
+
+      hostClient.ws.send(
+        JSON.stringify({
+          type: WS_TYPES.SESSION_ACCEPT,
+          toClientId: 'er_lan_ctrl_2',
+          sessionId: 'lan_sess_1',
+        })
+      )
+      await sleep(80)
+      const accepted = ctrlClient.messages.find((m) => m.type === WS_TYPES.SESSION_ACCEPT && m.sessionId === 'lan_sess_1')
+      assert.ok(accepted, 'Expected ctrlClient to receive session:accept')
+      assert.equal(accepted.fromClientId, 'er_lan_host_1')
+
+      ctrlClient.ws.send(
+        JSON.stringify({
+          type: 'webrtc:offer',
+          toClientId: 'er_lan_host_1',
+          sessionId: 'lan_sess_1',
+          sdp: { type: 'offer', sdp: 'v=0' },
+        })
+      )
+      ctrlClient.ws.send(
+        JSON.stringify({
+          type: 'channel:event',
+          toClientId: 'er_lan_host_1',
+          payload: { type: 'SimpleAction.mouseMove', x: 0.5, y: 0.5 },
+        })
+      )
+      ctrlClient.ws.send(
+        JSON.stringify({
+          type: 'channel:rpc',
+          toClientId: 'er_lan_host_1',
+          requestId: 'rpc_lan_1',
+          action: 'system:info',
+          payload: {},
+        })
+      )
+      ctrlClient.ws.send(
+        JSON.stringify({
+          type: WS_TYPES.SESSION_REQUEST,
+          sessionId: 'lan_sess_missing',
+          targetClientId: 'er_missing',
+          mode: 'control',
+        })
+      )
+      await sleep(80)
+
+      assert.ok(hostClient.messages.some((m) => m.type === 'webrtc:offer' && m.fromClientId === 'er_lan_ctrl_2'))
+      assert.ok(hostClient.messages.some((m) => m.type === 'channel:event' && m.fromClientId === 'er_lan_ctrl_2'))
+      assert.ok(hostClient.messages.some((m) => m.type === 'channel:rpc' && m.requestId === 'rpc_lan_1' && m.fromClientId === 'er_lan_ctrl_2'))
+      assert.ok(
+        ctrlClient.messages.some((m) => m.type === WS_TYPES.SESSION_ERROR && m.sessionId === 'lan_sess_missing' && m.code === ERROR_CODES.TARGET_OFFLINE),
+        'Expected session:error TARGET_OFFLINE for missing peer'
+      )
+    } finally {
+      try {
+        hostClient.ws.close()
+      } catch {}
+      try {
+        ctrlClient.ws.close()
+      } catch {}
+    }
   } finally {
     lanHost.dispose()
   }

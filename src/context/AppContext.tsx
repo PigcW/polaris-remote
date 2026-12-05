@@ -734,6 +734,12 @@ export const AppProvider: React.FC<{
   const hostControlHandlerRef = useRef<((msg: Record<string, any>, fromClientId?: string) => void) | null>(null)
   const hostStopAuxLoopsRef = useRef<(() => void) | null>(null)
   const hostCursorStartRef = useRef<((peerClientId: string) => void) | null>(null)
+  const teardownHostSessionRef = useRef<
+    ((
+      reason: 'remote_close' | 'peer_disconnect' | 'host_ice_disconnected' | 'local_disconnect' | 'takeover_handoff',
+      opts?: { lockHost?: boolean; expectedSessionId?: string }
+    ) => boolean) | null
+  >(null)
   const [knownPeerEndpoints, setKnownPeerEndpoints] = useState<KnownPeerEndpointRecord[]>([])
   const recordedEndpointHashRef = useRef<Map<string, string>>(new Map())
   const [accessibilityTrusted, setAccessibilityTrusted] = useState<boolean | null>(null)
@@ -1073,6 +1079,10 @@ export const AppProvider: React.FC<{
       }
       hostRtcRef.current?.setHostVideoPaused(false)
       hostRtcRef.current?.cleanup()
+      if (activeHostRtcRef.current && activeHostRtcRef.current !== hostRtcRef.current) {
+        activeHostRtcRef.current.setHostVideoPaused(false)
+        activeHostRtcRef.current.cleanup()
+      }
       window.easyRemoteNative?.injectInput?.({ type: 'release_all_mouse' }).catch(() => {})
       activeHostSessionIdRef.current = null
       activeHostPeerIdRef.current = null
@@ -1116,6 +1126,7 @@ export const AppProvider: React.FC<{
     },
     [removeControlledSession]
   )
+  teardownHostSessionRef.current = teardownHostSession
 
   const updatePasteFileTransfer = useCallback((next: PasteFileTransferState | null) => {
     if (pasteDismissTimerRef.current !== null) {
@@ -4153,8 +4164,19 @@ export const AppProvider: React.FC<{
       isRemoteCloudUrl(settings.signalingUrl) &&
       !settings.account?.loggedIn &&
       !settings.signalingToken
-    signalingRef.current?.setUrl(settings.signalingUrl, settings.signalingToken || '', accTok, !holdCloud)
-  }, [isElectronRuntime, settings.signalingUrl, settings.signalingToken, settings.account?.loggedIn, settings.account?.token])
+    const tokenForUrl =
+      settings.networkMode === 'self-hosted' || isRemoteCloudUrl(settings.signalingUrl)
+        ? settings.signalingToken || ''
+        : ''
+    signalingRef.current?.setUrl(settings.signalingUrl, tokenForUrl, accTok, !holdCloud)
+  }, [
+    isElectronRuntime,
+    settings.networkMode,
+    settings.signalingUrl,
+    settings.signalingToken,
+    settings.account?.loggedIn,
+    settings.account?.token,
+  ])
 
   // Secondary Passive Local Loopback Listener: keeps local 9446 host reachable for LAN/Tailscale callers
   // even while the primary signaling channel stays connected to Cloud ECS or Cloudflare Edge.
@@ -4164,9 +4186,12 @@ export const AppProvider: React.FC<{
     }
     const port = lanHostStatus.port
     const primaryUrl = String(settings.signalingUrl || '').trim()
-    const primaryIsSameLoopback =
-      primaryUrl === `ws://127.0.0.1:${port}` || primaryUrl === `ws://localhost:${port}`
-    if (primaryIsSameLoopback) {
+    const localHostUrls = new Set<string>([
+      `ws://127.0.0.1:${port}`,
+      `ws://localhost:${port}`,
+      ...(lanHostStatus.lanIps || []).map((ip) => `ws://${ip}:${port}`),
+    ])
+    if (localHostUrls.has(primaryUrl)) {
       return
     }
 
@@ -4187,8 +4212,19 @@ export const AppProvider: React.FC<{
         lanHostRtc.replyChannelRpc(channelName, reqId, ok, dataOrErr)
       })
     }
+    lanHostRtc.onLocalKeyframeRequest = () => {
+      window.easyRemoteNative?.requestNativeKeyframe?.('main-remote').catch(() => {})
+    }
+    lanHostRtc.onMicAudioPacket = ({ base64, sampleRate }) => {
+      if (!hostMicPlayerRef.current) {
+        hostMicPlayerRef.current = new NativeAudioPlayer()
+      }
+      hostMicPlayerRef.current.setConfig(true, 90)
+      hostMicPlayerRef.current.feedPcmInt16Base64(base64, sampleRate || 16000, 1)
+    }
     lanHostRtc.onHostPeerDisconnected = (sid) => {
-      if (activeHostSessionIdRef.current === sid) {
+      const closed = teardownHostSessionRef.current?.('host_ice_disconnected', { expectedSessionId: sid })
+      if (!closed && activeHostSessionIdRef.current === sid) {
         activeHostSessionIdRef.current = null
         activeHostPeerIdRef.current = null
         hostStopAuxLoopsRef.current?.()
@@ -4207,6 +4243,15 @@ export const AppProvider: React.FC<{
         const isSameAccount = Boolean(
           msg.sameAccount || (localAccountId && msg.fromAccountId && localAccountId === msg.fromAccountId)
         )
+        if (isSameAccount && !curSettings.allowSameAccountControl) {
+          lanClient.send({
+            type: 'session:reject',
+            toClientId: msg.fromClientId,
+            sessionId: msg.sessionId,
+            message: '被控端已关闭「允许同账号免确认控制本设备」',
+          })
+          return
+        }
         let verifiedAuto = Boolean(msg.autoAccept && (!isSameAccount || curSettings.allowSameAccountControl))
         if (!verifiedAuto && !isSameAccount && msg.peerAuth?.publicKeyHex && window.easyRemoteNative?.peerVerifyChallenge) {
           const ver = await window.easyRemoteNative
@@ -4225,12 +4270,18 @@ export const AppProvider: React.FC<{
         }
         if (verifiedAuto) {
           if (activeHostSessionIdRef.current && activeHostSessionIdRef.current !== msg.sessionId) {
-            hostStopAuxLoopsRef.current?.()
+            teardownHostSessionRef.current?.('takeover_handoff')
           }
           activeHostSessionIdRef.current = msg.sessionId
           activeHostPeerIdRef.current = msg.fromClientId
           activeHostSignalClientRef.current = lanClient
           activeHostRtcRef.current = lanHostRtc
+          const info = await window.easyRemoteNative?.getSystemInfo?.().catch(() => null)
+          if (info) {
+            const granted = info.screenRecordingStatus === 'granted'
+            screenRecordingGrantedRef.current = granted
+            setScreenRecordingGranted(granted)
+          }
           setControlledSessions((prev) => [
             {
               sessionId: msg.sessionId,
@@ -4271,16 +4322,45 @@ export const AppProvider: React.FC<{
         })
         return
       }
+      if (msg.type === 'session:resume' && msg.sessionId && msg.fromClientId) {
+        if (activeHostSessionIdRef.current === msg.sessionId) {
+          activeHostPeerIdRef.current = msg.fromClientId
+          activeHostSignalClientRef.current = lanClient
+          activeHostRtcRef.current = lanHostRtc
+          void lanHostRtc.preacquireDisplayStream().catch(() => {})
+          lanClient.send({
+            type: 'session:accept',
+            toClientId: msg.fromClientId,
+            sessionId: msg.sessionId,
+            resumed: true,
+          })
+        }
+        return
+      }
+      if (msg.type === 'session:control_mode') {
+        hostControlHandlerRef.current?.({ type: 'session:control_mode', mode: msg.mode }, msg.fromClientId)
+        return
+      }
       if (msg.type === 'webrtc:offer') {
+        if (activeHostSessionIdRef.current && msg.sessionId && activeHostSessionIdRef.current !== msg.sessionId) {
+          teardownHostSessionRef.current?.('takeover_handoff')
+        }
         if (!msg.iceRestart) hostSessionGenRef.current += 1
         const offerGen = hostSessionGenRef.current
         if (msg.sessionId) activeHostSessionIdRef.current = msg.sessionId
         activeHostPeerIdRef.current = msg.fromClientId
         activeHostSignalClientRef.current = lanClient
         activeHostRtcRef.current = lanHostRtc
+        if (isElectronRuntime && !screenRecordingGrantedRef.current) {
+          lanClient.send({
+            type: 'channel:event',
+            toClientId: msg.fromClientId,
+            payload: { type: 'capture:untrusted' },
+          })
+        }
         try {
           await lanHostRtc.handleOfferAsHost(msg.sessionId, msg.fromClientId, msg.sdp, {
-            forceTurnRelay: false,
+            forceTurnRelay: Boolean(msg.forceTurnRelay),
             iceRestart: Boolean(msg.iceRestart),
           })
           if (!msg.iceRestart && hostSessionGenRef.current === offerGen && activeHostPeerIdRef.current === msg.fromClientId) {
@@ -4296,11 +4376,19 @@ export const AppProvider: React.FC<{
         return
       }
       if (msg.type === 'session:close' && activeHostSessionIdRef.current === msg.sessionId) {
-        lanHostRtc.cleanup()
-        hostStopAuxLoopsRef.current?.()
-        activeHostSessionIdRef.current = null
-        activeHostPeerIdRef.current = null
-        setControlledSessions((prev) => prev.filter((s) => s.sessionId !== msg.sessionId))
+        const reason = msg.reason === 'peer_disconnect' ? 'peer_disconnect' : 'remote_close'
+        teardownHostSessionRef.current?.(reason, {
+          lockHost: Boolean(msg.lockHost),
+          expectedSessionId: msg.sessionId,
+        })
+        pushToast(
+          msg.reason === 'peer_disconnect' ? 'warning' : 'info',
+          msg.message || '主控端已结束局域网直连会话'
+        )
+        return
+      }
+      if (msg.type === 'channel:event' && msg.payload) {
+        hostControlHandlerRef.current?.(msg.payload, msg.fromClientId)
         return
       }
       if (msg.type === 'channel:rpc' && msg.requestId) {
@@ -4324,7 +4412,7 @@ export const AppProvider: React.FC<{
       lanHostRtc.cleanup()
       lanClient.disconnect()
     }
-  }, [clientId, isElectronRuntime, lanHostStatus?.running, lanHostStatus?.port, pushToast, settings.signalingUrl, standaloneDesktop])
+  }, [clientId, isElectronRuntime, lanHostStatus?.running, lanHostStatus?.port, lanHostStatus?.lanIps, pushToast, settings.signalingUrl, standaloneDesktop])
 
   // Register/refresh local peer metadata whenever system info or assist toggle updates
   useEffect(() => {
@@ -4785,7 +4873,7 @@ export const AppProvider: React.FC<{
         ? list.find((s) => s.sessionId === sessionId)
         : list[0] || activeControlledSessionRef.current
       if (!controlled) return
-      signalingRef.current?.send({
+      ;(activeHostSignalClientRef.current || signalingRef.current)?.send({
         type: 'session:close',
         toClientId: controlled.fromClientId,
         sessionId: controlled.sessionId,
@@ -4800,7 +4888,7 @@ export const AppProvider: React.FC<{
     const list = controlledSessionsRef.current
     if (list.length === 0) return
     for (const s of list) {
-      signalingRef.current?.send({
+      ;(activeHostSignalClientRef.current || signalingRef.current)?.send({
         type: 'session:close',
         toClientId: s.fromClientId,
         sessionId: s.sessionId,
@@ -5583,6 +5671,10 @@ export const AppProvider: React.FC<{
       const targetWs = parsed.wsUrl
       const curSignal = String(settingsRef.current.signalingUrl || '').trim()
       if (curSignal !== targetWs) {
+        livePeersRef.current = []
+        setLivePeers([])
+        const accTok = settingsRef.current.account?.loggedIn ? settingsRef.current.account.token || '' : ''
+        signalingRef.current?.setUrl(targetWs, '', accTok, true)
         updateSettings({ signalingUrl: targetWs })
       }
       pushToast('info', `正在直连 ${parsed.host}:${parsed.port || 9446}...`)
@@ -5590,7 +5682,7 @@ export const AppProvider: React.FC<{
       const deadline = Date.now() + 6500
       let matchedPeer: RemotePeerSummary | undefined
       while (Date.now() < deadline) {
-        if (signalingRef.current?.connected) {
+        if (signalingRef.current?.connected && signalingRef.current.getUrl() === targetWs) {
           const candidates = livePeersRef.current.filter((p) => !isSelfDeviceTarget(p))
           matchedPeer =
             (parsed.codeId &&
