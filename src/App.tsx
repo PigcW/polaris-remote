@@ -153,52 +153,84 @@ const IncomingAssistModal: React.FC = () => {
   const { incomingRequest, respondIncomingRequest } = useApp()
   if (!incomingRequest) return null
   const isWebGesture = incomingRequest.reason === 'web_gesture'
-  return (
-    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/45 p-3 backdrop-blur-sm">
-      <div className="w-[400px] max-w-[calc(100vw-24px)] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-6 shadow-[var(--er-popover-shadow)]">
-        <h3 className="text-[16px] font-semibold text-[var(--er-text)]">
-          {isWebGesture ? '浏览器端需授权屏幕共享' : '收到远程协助请求'}
-        </h3>
-        <p className="mt-2 text-[13px] leading-relaxed text-[var(--er-text-2)]">
-          {isWebGesture ? (
-            <>
-              已识别来自同账号设备 <strong className="text-[var(--er-text)]">{incomingRequest.fromName}</strong> 的免确认连接；因当前运行在浏览器中，需点击一次以触发浏览器的屏幕共享授权（使用 EasyRemote 桌面客户端即可完全静默无人值守直连）。
-            </>
-          ) : (
-            <>
-              <strong className="text-[var(--er-text)]">{incomingRequest.fromName}</strong> 请求
-              {incomingRequest.mode === 'view' ? '观看' : '控制'}本机桌面并建立 WebRTC 加密连接，是否允许？
-            </>
-          )}
-        </p>
-        {incomingRequest.fromFingerprint && (
-          <div className="mt-2.5 flex items-center justify-between rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] px-3 py-1.5 text-[11px]">
-            <span className="text-[var(--er-text-3)]">设备 Ed25519 指纹</span>
-            <span className="font-metric font-semibold text-[var(--er-accent)]">
-              {incomingRequest.fromFingerprint}
-            </span>
-          </div>
-        )}
-        <div className="mt-5 flex flex-wrap justify-end gap-2">
-          <button
-            onClick={() => respondIncomingRequest(false)}
-            className="rounded-xl border border-[var(--er-border)] bg-[var(--er-subtle)] px-3.5 py-2 text-[13px] font-medium text-[var(--er-text-2)] transition hover:bg-[var(--er-hover)] hover:text-[var(--er-text)]"
-          >
-            拒绝
-          </button>
-          {!isWebGesture && incomingRequest.fromPublicKeyHex && (
+  if (isWebGesture) {
+    return (
+      <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/45 p-3 backdrop-blur-sm">
+        <div className="w-[400px] max-w-[calc(100vw-24px)] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-6 shadow-[var(--er-popover-shadow)]">
+          <h3 className="text-[16px] font-semibold text-[var(--er-text)]">浏览器端需授权屏幕共享</h3>
+          <p className="mt-2 text-[13px] leading-relaxed text-[var(--er-text-2)]">
+            已识别来自同账号设备 <strong className="text-[var(--er-text)]">{incomingRequest.fromName}</strong>{' '}
+            的免确认连接；因当前运行在浏览器中，需点击一次以触发浏览器的屏幕共享授权（使用 Polaris 桌面客户端即可完全静默无人值守直连）。
+          </p>
+          <div className="mt-5 flex flex-wrap justify-end gap-2">
             <button
-              onClick={() => respondIncomingRequest(true, { trustPeer: true })}
-              className="rounded-xl border border-[var(--er-accent)]/40 bg-[var(--er-accent-tint)] px-3.5 py-2 text-[13px] font-semibold text-[var(--er-accent)] transition hover:opacity-90"
+              onClick={() => respondIncomingRequest(false)}
+              className="rounded-xl border border-[var(--er-border)] bg-[var(--er-subtle)] px-3.5 py-2 text-[13px] font-medium text-[var(--er-text-2)] transition hover:bg-[var(--er-hover)] hover:text-[var(--er-text)]"
             >
-              同意并永久信任
+              拒绝
             </button>
+            <button
+              onClick={() => respondIncomingRequest(true)}
+              className="rounded-xl bg-[var(--er-cta-bg)] px-4 py-2 text-[13px] font-semibold text-[var(--er-cta-text)] transition hover:opacity-90"
+            >
+              同意并共享屏幕
+            </button>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div className="er-macos-banner-in fixed right-4 top-12 z-[90] w-[368px] max-w-[calc(100vw-24px)] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)]/95 p-4 shadow-[var(--er-popover-shadow)] backdrop-blur-xl">
+      <div className="flex items-start gap-3">
+        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--er-accent-tint)] text-[var(--er-accent)]">
+          <MonitorCheck className="h-5 w-5" />
+        </div>
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[13px] font-semibold text-[var(--er-text)]">
+              {incomingRequest.isLanDirect ? 'Polaris 隔空直连请求' : '收到远程连接请求'}
+            </span>
+            {incomingRequest.verifyCode && (
+              <span className="font-metric rounded-md bg-[var(--er-accent-tint)] px-2 py-0.5 text-[12px] font-bold tracking-wider text-[var(--er-accent)]">
+                核验码 {incomingRequest.verifyCode}
+              </span>
+            )}
+          </div>
+          <p className="text-[12px] leading-relaxed text-[var(--er-text-2)]">
+            <strong className="text-[var(--er-text)]">{incomingRequest.fromName}</strong> 请求
+            {incomingRequest.mode === 'view' ? '观看' : '控制'}本机桌面
+          </p>
+          {incomingRequest.fromFingerprint && (
+            <div className="font-metric truncate text-[10.5px] text-[var(--er-text-3)]">
+              指纹：{incomingRequest.fromFingerprint}
+            </div>
           )}
+        </div>
+      </div>
+
+      <div className="mt-3.5 space-y-1.5">
+        {incomingRequest.fromPublicKeyHex && (
+          <button
+            onClick={() => respondIncomingRequest(true, { trustPeer: true })}
+            className="w-full rounded-xl bg-[var(--er-cta-bg)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--er-cta-text)] transition hover:opacity-90"
+          >
+            接受并永久信任（自动交换公钥）
+          </button>
+        )}
+        <div className="grid grid-cols-2 gap-1.5">
           <button
             onClick={() => respondIncomingRequest(true)}
-            className="rounded-xl bg-[var(--er-cta-bg)] px-4 py-2 text-[13px] font-semibold text-[var(--er-cta-text)] transition hover:opacity-90"
+            className="rounded-xl border border-[var(--er-border-strong)] bg-[var(--er-bg)] px-3 py-1.5 text-[12px] font-medium text-[var(--er-text)] transition hover:bg-[var(--er-hover)]"
           >
-            同意并共享屏幕
+            {incomingRequest.fromPublicKeyHex ? '仅本次允许' : '同意并共享屏幕'}
+          </button>
+          <button
+            onClick={() => respondIncomingRequest(false)}
+            className="rounded-xl border border-[var(--er-danger)]/35 bg-[var(--er-danger-tint)] px-3 py-1.5 text-[12px] font-medium text-[var(--er-danger)] transition hover:opacity-90"
+          >
+            拒绝
           </button>
         </div>
       </div>

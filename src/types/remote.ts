@@ -88,6 +88,8 @@ export interface Device {
   publicKeyHex?: string
   fingerprint?: string
   workspaceId?: string
+  transportBadge?: 'lan' | 'tailscale' | 'cloud'
+  directWsUrl?: string
   status: DeviceStatus
   controlledBy?: string
   controlledByClientId?: string
@@ -233,6 +235,8 @@ export interface IncomingSessionRequest {
   } | null
   mode: 'control' | 'view'
   sameAccount?: boolean
+  verifyCode?: string
+  isLanDirect?: boolean
   reason?: 'same_account' | 'assist_code' | 'confirmation' | 'web_gesture'
 }
 
@@ -361,6 +365,16 @@ export interface AppSettings {
   defaultAutoLock: boolean
   customPrivacyWallpaper?: string
   // 网络
+  networkMode?: NetworkMode
+  allowLanDiscovery?: boolean
+  cloudSignalingUrl?: string
+  cloudMeshOverlay?: boolean
+  tailscaleSyncToList?: boolean
+  tailscalePriorityMedia?: boolean
+  zeroServerWanBridge?: 'tailscale' | 'blind-ws' | 'none'
+  zeroServerBlindUrl?: string
+  selfHostedSignalingUrl?: string
+  selfHostedSignalingToken?: string
   signalingUrl: string
   signalingToken?: string
   backboneNodes?: BackboneNode[]
@@ -372,6 +386,26 @@ export interface AppSettings {
   proxyPort: string
   proxyUsername: string
   proxyPassword: string
+}
+
+export type NetworkMode = 'cloud' | 'tailscale' | 'zero-ca' | 'self-hosted'
+
+export interface LanDiscoveredPeer {
+  id: string
+  host: string
+  port: number
+  wsUrl: string
+  hostname: string
+  deviceName: string
+  os: DeviceOS
+  rttMs: number
+  publicKeyHex?: string
+  fingerprint?: string
+  workspaceId?: string
+  accountId?: string
+  sameAccountMatch?: boolean
+  isPeerHost?: boolean
+  clients?: number
 }
 
 export interface CustomRelayServer {

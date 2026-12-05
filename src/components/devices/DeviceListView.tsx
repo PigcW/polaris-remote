@@ -9,6 +9,7 @@ import {
   KeyRound,
   LogIn,
   Monitor,
+  Radar,
   RefreshCw,
   Search,
   Terminal as TerminalIcon,
@@ -22,6 +23,7 @@ import { Device } from '../../types/remote'
 import { EasyRemoteLogo } from '../common/BrandIcons'
 import { DeviceFanDeck } from './DeviceFanDeck'
 import { DeviceDetailPanel } from './DeviceDetailPanel'
+import { AirDropLanRadar } from '../network/AirDropLanRadar'
 
 interface DeviceListViewProps {
   filterCategory: 'all' | 'mine'
@@ -53,7 +55,12 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
     tailscaleLoading,
     refreshTailscaleStatus,
     connectSmartPeer,
+    lanPeers,
+    lanScanning,
+    scanLanPeers,
   } = useApp()
+
+  const [radarOpen, setRadarOpen] = useState(false)
 
   const [query, setQuery] = useState('')
   const [searchExpanded, setSearchExpanded] = useState(false)
@@ -281,6 +288,29 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
           </div>
 
           <div className="flex items-center gap-2">
+            {window.easyRemoteNative?.discoverLanSignaling && (
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !radarOpen
+                  setRadarOpen(next)
+                  if (next) void scanLanPeers({ silent: true })
+                }}
+                className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] font-medium transition ${
+                  radarOpen
+                    ? 'border-[var(--er-accent)] bg-[var(--er-accent-tint)] text-[var(--er-accent)]'
+                    : 'border-[var(--er-border)] bg-[var(--er-surface)] text-[var(--er-text-2)] shadow-[var(--er-btn-shadow)] hover:text-[var(--er-text)]'
+                }`}
+              >
+                <Radar className={`h-3.5 w-3.5 ${lanScanning ? 'animate-spin' : ''}`} />
+                <span>隔空发现雷达</span>
+                {lanPeers.length > 0 && (
+                  <span className="rounded-full bg-[var(--er-online-tint)] px-1.5 text-[10px] font-semibold text-[var(--er-online)]">
+                    {lanPeers.length}
+                  </span>
+                )}
+              </button>
+            )}
             {visibleDevices.length > 1 && (
               <span className="hidden items-center gap-1 text-[11.5px] text-[var(--er-text-3)] sm:inline-flex">
                 <kbd className="er-kbd">←</kbd>
@@ -290,6 +320,8 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
             )}
           </div>
         </div>
+
+        {radarOpen && <AirDropLanRadar onClose={() => setRadarOpen(false)} />}
 
         {/* Native Tailscale Mesh Quick-Connect Strip */}
         {tailscaleStatus?.running && tailscaleStatus.peers.some((p) => p.online) && (
@@ -408,17 +440,28 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
                     <div className="mb-3 flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--er-subtle)] text-[var(--er-text)]">
                       <KeyRound className="h-4 w-4" />
                     </div>
-                    <h2 className="text-[14.5px] font-semibold text-[var(--er-text)]">设备码快速协助</h2>
+                    <h2 className="text-[14.5px] font-semibold text-[var(--er-text)]">
+                      {window.easyRemoteNative?.discoverLanSignaling ? '局域网隔空发现 / 设备码' : '设备码快速协助'}
+                    </h2>
                     <p className="mt-1.5 text-[12px] leading-relaxed text-[var(--er-text-2)]">
-                      无需注册同账号，直接输入对方桌面端显示的 9 位设备 ID 与临时验证码即可连接。
+                      {window.easyRemoteNative?.discoverLanSignaling
+                        ? '无需登录账号，直接打开局域网隔空发现雷达扫描同 Wi-Fi 设备，或输入 9 位设备 ID 连接。'
+                        : '无需注册同账号，直接输入对方桌面端显示的 9 位设备 ID 与临时验证码即可连接。'}
                     </p>
                   </div>
                   <button
                     type="button"
-                    onClick={() => setActiveTab('assist')}
+                    onClick={() => {
+                      if (window.easyRemoteNative?.discoverLanSignaling) {
+                        setRadarOpen(true)
+                        void scanLanPeers({ silent: false })
+                      } else {
+                        setActiveTab('assist')
+                      }
+                    }}
                     className="mt-5 inline-flex h-9 items-center justify-center gap-1.5 rounded-xl border border-[var(--er-border-strong)] bg-[var(--er-subtle)] px-4 text-[12.5px] font-semibold text-[var(--er-text)] transition hover:bg-[var(--er-hover)]"
                   >
-                    <span>前往远程协助</span>
+                    <span>{window.easyRemoteNative?.discoverLanSignaling ? '扫描局域网设备' : '前往远程协助'}</span>
                     <ArrowUpRight className="h-3.5 w-3.5" />
                   </button>
                 </div>

@@ -150,6 +150,12 @@ const IPC_CHANNELS = {
   PLUGIN_SESSION_RESIZE: 'native:pluginSessionResize',
   PLUGIN_SESSION_ACK: 'native:pluginSessionAck',
   PLUGIN_SESSION_STOP: 'native:pluginSessionStop',
+  LAN_HOST_STATUS: 'native:lanHostStatus',
+  LAN_SET_DISCOVERABLE: 'native:lanSetDiscoverable',
+  LAN_CREATE_PAIR_CODE: 'native:lanCreatePairCode',
+  LAN_CLAIM_PAIR_CODE: 'native:lanClaimPairCode',
+  LAN_UPDATE_METADATA: 'native:lanUpdateMetadata',
+  NETWORK_DIAGNOSE: 'native:networkDiagnose',
 }
 
 const IPC_EVENTS = {
@@ -175,6 +181,7 @@ const IPC_EVENTS = {
   PLUGIN_SESSION_STATE: 'native:pluginSessionState',
   PLUGIN_SESSION_STOPPED: 'native:pluginSessionStopped',
   PLUGIN_LOG: 'native:pluginLog',
+  LAN_PAIR_COMPLETED: 'native:lanPairCompleted',
 }
 
 module.exports = { IPC_CHANNELS, IPC_EVENTS }

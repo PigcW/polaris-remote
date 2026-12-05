@@ -303,3 +303,52 @@ export function rankDirectCandidateUrls(endpoints = [], { preferLanFirst = false
   })
   return ranked
 }
+
+/**
+ * Computes a deterministic, order-independent 4-digit visual verification code
+ * from two device identities/fingerprints so both AirDrop peers see the exact same digits.
+ */
+export function computeVisualVerifyCode(idA = '', idB = '') {
+  const a = String(idA || '').trim().toLowerCase()
+  const b = String(idB || '').trim().toLowerCase()
+  const pair = [a, b].sort().join('|')
+  let hash = 0x811c9dc5
+  for (let i = 0; i < pair.length; i++) {
+    hash ^= pair.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return String(hash % 10000).padStart(4, '0')
+}
+
+/**
+ * Parses `polaris-pair://<host>:<port>/<codeId>` or `<host>:<port>/<code>` or bare `PLRS-XXXX-XXXX`.
+ */
+export function parsePairingInput(raw = '') {
+  const input = String(raw || '').trim()
+  if (!input) return { ok: false }
+  if (/^polaris-pair:\/\//i.test(input)) {
+    try {
+      const u = new URL(input)
+      const host = u.hostname.replace(/^\[|\]$/g, '').trim()
+      const port = Number(u.port || 9446) || 9446
+      const code = u.pathname.replace(/^\/+|\/+$/g, '').trim().toUpperCase()
+      if (host && code) return { ok: true, host, port, code }
+    } catch {
+      return { ok: false }
+    }
+  }
+  const slashIdx = input.indexOf('/')
+  if (slashIdx > 0) {
+    const hostPort = input.slice(0, slashIdx).trim()
+    const code = input.slice(slashIdx + 1).trim().toUpperCase()
+    const parsed = parseDirectConnectUri(hostPort)
+    if (parsed.ok && parsed.host && code) {
+      return { ok: true, host: parsed.host, port: parsed.port || 9446, code }
+    }
+  }
+  const cleanCode = input.toUpperCase()
+  if (/^(?:PLRS-)?[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(cleanCode)) {
+    return { ok: true, host: '', port: 9446, code: cleanCode.startsWith('PLRS-') ? cleanCode : `PLRS-${cleanCode}` }
+  }
+  return { ok: false }
+}

@@ -933,6 +933,7 @@ async function bootMultiTierServices() {
 
     embeddedService = new subs.svcMod.EasyRemoteService({ signalBaseUrl: httpSignal })
     await embeddedService.start({ spawnHost: false })
+    await hostAgent.startLocalLanHost()
   } catch (err) {
     console.warn('[EasyRemote Service Boot] non-fatal warning:', err?.message || err)
   }
@@ -970,6 +971,9 @@ app.whenReady().then(async () => {
     },
     onPluginLog: (entry) => {
       broadcastToRenderers(IPC_EVENTS.PLUGIN_LOG, entry)
+    },
+    onLanPairCompleted: (info) => {
+      broadcastToRenderers(IPC_EVENTS.LAN_PAIR_COMPLETED, info)
     },
     onPortData: (connId, base64) => {
       broadcastToRenderers(IPC_EVENTS.REMOTE_PORT_DATA, { connId, base64 })

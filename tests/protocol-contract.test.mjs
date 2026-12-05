@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
+import dgram from 'node:dgram'
 import fs from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
@@ -12,6 +13,7 @@ import WebSocket from '../node_modules/ws/index.js'
 import { createPlatformProvider } from '../runtime/native/platformProvider.mjs'
 import { FrameWindow } from '../runtime/subsystems/chromeController.mjs'
 import { getLocalIpv4Info } from '../runtime/subsystems/lanDiscovery.mjs'
+import { LocalLanHost } from '../runtime/subsystems/localLanHost.mjs'
 import { scanListeningPorts } from '../runtime/subsystems/portScanner.mjs'
 import { RustPtyClient } from '../runtime/subsystems/rustPtyClient.mjs'
 import { TmuxController } from '../runtime/subsystems/tmuxController.mjs'
@@ -68,7 +70,9 @@ import { ControllerSessionPool } from '../shared/sessionPool.mjs'
 import {
   buildDirectConnectUri,
   collectDirectConnectEndpoints,
+  computeVisualVerifyCode,
   parseDirectConnectUri,
+  parsePairingInput,
   rankDirectCandidateUrls,
 } from '../shared/directConnect.mjs'
 import {
@@ -81,6 +85,7 @@ import { normalizePluginConfig, validatePluginManifest } from '../shared/pluginP
 import { BUILTIN_PLUGIN_CATALOG } from '../shared/pluginCatalog.mjs'
 import {
   createWorkspaceCa,
+  getWorkspaceState,
   importDeviceCertificate,
   isPeerTrusted,
   issueDeviceCertificate,
@@ -2562,6 +2567,180 @@ function testUniversalControlCoexistenceAndIdleHygiene() {
   console.log('[PASS] 14. macOS Universal Control coexistence & idle hygiene (power policy, awdl/STUN/snapshot, CMTimeMake & UU parity)')
 }
 
+async function testAirDropLanHostAndUnifiedMesh(tempHome) {
+  const plainEncrypt = (s) => `plain:${Buffer.from(String(s), 'utf8').toString('base64')}`
+  const plainDecrypt = (s) =>
+    String(s || '').startsWith('plain:') ? Buffer.from(s.slice(6), 'base64').toString('utf8') : String(s || '')
+
+  // 1. Deterministic symmetric 4-digit visual verification code & pairing URI/code parser
+  const codeAB = computeVisualVerifyCode('POLARIS-AAAA-1111', 'POLARIS-BBBB-2222')
+  const codeBA = computeVisualVerifyCode('POLARIS-BBBB-2222', 'POLARIS-AAAA-1111')
+  const codeAC = computeVisualVerifyCode('POLARIS-AAAA-1111', 'POLARIS-CCCC-3333')
+  assert.match(codeAB, /^\d{4}$/)
+  assert.equal(codeAB, codeBA)
+  assert.notEqual(codeAB, codeAC)
+
+  const parsedUri = parsePairingInput('polaris-pair://192.168.1.25:9446/PLRS-AB12-CD34')
+  assert.equal(parsedUri.ok, true)
+  assert.equal(parsedUri.host, '192.168.1.25')
+  assert.equal(parsedUri.port, 9446)
+  assert.equal(parsedUri.code, 'PLRS-AB12-CD34')
+
+  const parsedCode = parsePairingInput('plrs-ab12-cd34')
+  assert.equal(parsedCode.ok, true)
+  assert.equal(parsedCode.host, '')
+  assert.equal(parsedCode.port, 9446)
+  assert.equal(parsedCode.code, 'PLRS-AB12-CD34')
+
+  // 2. Live LocalLanHost ephemeral HTTP/WS + UDP discovery + Stealth mode
+  const hostDir = path.join(tempHome, 'airdrop-host')
+  const peerDir = path.join(tempHome, 'airdrop-peer')
+  fs.mkdirSync(hostDir, { recursive: true })
+  fs.mkdirSync(peerDir, { recursive: true })
+
+  const hostId = loadOrCreateDeviceIdentity({ baseDir: hostDir, encryptSecret: plainEncrypt, decryptSecret: plainDecrypt })
+  const peerId = loadOrCreateDeviceIdentity({ baseDir: peerDir, encryptSecret: plainEncrypt, decryptSecret: plainDecrypt })
+  const ws = createWorkspaceCa({
+    workspaceName: 'AirDrop Test Mesh',
+    deviceName: 'StudioMac-Test',
+    deviceOs: 'macos',
+    baseDir: hostDir,
+    encryptSecret: plainEncrypt,
+    decryptSecret: plainDecrypt,
+  })
+  assert.equal(ws.configured, true)
+
+  const scopedPeerTrust = {
+    trustPeer: (peer, opts = {}) => trustPeer(peer, { ...opts, baseDir: hostDir }),
+    getWorkspaceState: (opts = {}) => getWorkspaceState({ ...opts, baseDir: hostDir }),
+    issueDeviceCertificate: (params, opts = {}) =>
+      issueDeviceCertificate(params, { ...opts, baseDir: hostDir, decryptSecret: plainDecrypt }),
+  }
+
+  const lanHost = new LocalLanHost({
+    deviceName: 'StudioMac-Test',
+    osName: 'macos',
+    publicKeyHex: hostId.publicKeyHex,
+    fingerprint: hostId.fingerprint,
+    workspaceId: ws.workspaceId,
+    allowLanDiscovery: true,
+    peerTrust: scopedPeerTrust,
+    configStore: { decryptSecret: plainDecrypt },
+  })
+
+  await lanHost.start({ preferredPort: 0, discoveryPort: 0 })
+  try {
+    assert.ok(lanHost.port > 0)
+    assert.ok(lanHost.discoveryPort > 0)
+
+    const healthRes = await fetch(`http://127.0.0.1:${lanHost.port}/health`)
+    assert.equal(healthRes.status, 200)
+    const health = await healthRes.json()
+    assert.equal(health.ok, true)
+    assert.equal(health.service, 'polaris-local-lan')
+    assert.equal(health.allowLanDiscovery, true)
+    assert.equal(health.deviceName, 'StudioMac-Test')
+
+    const sendUdpProbe = (timeoutMs = 500) =>
+      new Promise((resolve) => {
+        const sock = dgram.createSocket('udp4')
+        let settled = false
+        const finish = (val) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          try {
+            sock.close()
+          } catch {}
+          resolve(val)
+        }
+        const timer = setTimeout(() => finish(null), timeoutMs)
+        sock.on('message', (buf) => {
+          try {
+            const msg = JSON.parse(buf.toString('utf8'))
+            if (msg?.type === 'easyremote:beacon') finish(msg)
+          } catch {}
+        })
+        sock.bind(0, '127.0.0.1', () => {
+          const pkt = Buffer.from(JSON.stringify({ type: 'easyremote:discover', ts: Date.now() }))
+          sock.send(pkt, lanHost.discoveryPort, '127.0.0.1')
+        })
+      })
+
+    const beacon = await sendUdpProbe(600)
+    assert.ok(beacon, 'Expected UDP easyremote:beacon when allowLanDiscovery=true')
+    assert.equal(beacon.isPeerHost, true)
+    assert.equal(beacon.deviceName, 'StudioMac-Test')
+    assert.equal(beacon.fingerprint, hostId.fingerprint)
+    assert.equal(beacon.port, lanHost.port)
+
+    // Stealth mode suppresses UDP beacon replies completely
+    lanHost.setMetadata({ allowLanDiscovery: false })
+    const silentBeacon = await sendUdpProbe(220)
+    assert.equal(silentBeacon, null, 'Expected UDP beacon to stay silent when allowLanDiscovery=false')
+
+    // 3. End-to-end 6-digit one-time pairing + automatic Root CA cert issuance + replay rejection
+    const created = lanHost.createPairingCode({ ttlMs: 60_000 })
+    assert.equal(created.ok, true)
+    assert.match(created.code, /^PLRS-[A-Z0-9]{4}-[A-Z0-9]{4}$/)
+    assert.ok(created.pairUri.startsWith('polaris-pair://'))
+
+    const claimed = await lanHost.claimRemotePairingCode({
+      host: '127.0.0.1',
+      port: lanHost.port,
+      code: created.code,
+      devicePublicKeyHex: peerId.publicKeyHex,
+      deviceName: 'MacBook-Peer',
+      deviceOs: 'macos',
+    })
+    assert.equal(claimed.ok, true)
+    assert.equal(claimed.hostName, 'StudioMac-Test')
+    assert.ok(String(claimed.inviteBundle || '').startsWith('polaris-cert://'))
+    assert.equal(isPeerTrusted(peerId.publicKeyHex, { baseDir: hostDir }), true)
+
+    const replay = await lanHost.claimRemotePairingCode({
+      host: '127.0.0.1',
+      port: lanHost.port,
+      code: created.code,
+      devicePublicKeyHex: peerId.publicKeyHex,
+      deviceName: 'MacBook-Peer',
+      deviceOs: 'macos',
+    })
+    assert.equal(replay.ok, false, 'Consumed pairing code must reject replay attempts')
+  } finally {
+    lanHost.dispose()
+  }
+
+  // 4. Isolated encrypted selfHostedSignalingToken persistence in configStore.mjs
+  const cfgDir = path.join(tempHome, 'mode-token-isolation')
+  fs.mkdirSync(cfgDir, { recursive: true })
+  const cfgStoreUrl = pathToFileURL(path.join(ROOT, 'shared', 'configStore.mjs')).href
+  const verifyScript = `
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import path from 'node:path';
+    import { loadConfig, saveConfig } from ${JSON.stringify(cfgStoreUrl)};
+    saveConfig({
+      networkMode: 'self-hosted',
+      signalingToken: 'cloud-secret-1',
+      selfHostedSignalingToken: 'corp-secret-999',
+    });
+    const rawCfg = fs.readFileSync(path.join(process.env.EASYREMOTE_HOME, 'config.json'), 'utf8');
+    assert.equal(rawCfg.includes('corp-secret-999'), false);
+    assert.equal(rawCfg.includes('cloud-secret-1'), false);
+    const loaded = loadConfig();
+    assert.equal(loaded.networkMode, 'self-hosted');
+    assert.equal(loaded.signalingToken, 'cloud-secret-1');
+    assert.equal(loaded.selfHostedSignalingToken, 'corp-secret-999');
+  `
+  execFileSync(process.execPath, ['--input-type=module', '-e', verifyScript], {
+    env: { ...process.env, EASYREMOTE_HOME: cfgDir },
+    stdio: 'inherit',
+  })
+
+  console.log('[PASS] 16. AirDrop LAN host (ephemeral HTTP/WS + UDP stealth), 6-digit pairing CA issuance & mode token isolation')
+}
+
 async function main() {
   const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'er-contract-test-'))
   try {
@@ -2580,6 +2759,7 @@ async function main() {
     await testSessionLifecycleHardening(tempHome)
     testUniversalControlCoexistenceAndIdleHygiene()
     await testPluginCenterAndUniversalControl(tempHome)
+    await testAirDropLanHostAndUnifiedMesh(tempHome)
     console.log('ALL CONTRACT & REGRESSION TESTS PASSED!')
   } finally {
     fs.rmSync(tempHome, { recursive: true, force: true })

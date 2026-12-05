@@ -193,6 +193,7 @@ export function loadSecrets() {
     clientSecurityLockPassword: decryptSecret(sealed.clientSecurityLockPassword || ''),
     proxyPassword: decryptSecret(sealed.proxyPassword || ''),
     signalingToken: decryptSecret(sealed.signalingToken || ''),
+    selfHostedSignalingToken: decryptSecret(sealed.selfHostedSignalingToken || ''),
     accountToken: decryptSecret(sealed.accountToken || ''),
     customRelayCredentials,
   }
@@ -214,6 +215,13 @@ export function saveSecrets(patch = {}) {
       next.signalingToken = encryptSecret(patch.signalingToken)
     } else if (patch.clearSignalingToken === true) {
       next.signalingToken = ''
+    }
+  }
+  if (typeof patch.selfHostedSignalingToken === 'string') {
+    if (patch.selfHostedSignalingToken.trim()) {
+      next.selfHostedSignalingToken = encryptSecret(patch.selfHostedSignalingToken)
+    } else if (patch.clearSelfHostedSignalingToken === true) {
+      next.selfHostedSignalingToken = ''
     }
   }
   if (typeof patch.accountToken === 'string') {
@@ -259,6 +267,7 @@ export function loadConfig() {
       : {}),
     ...(secrets.proxyPassword ? { proxyPassword: secrets.proxyPassword } : {}),
     ...(resolvedToken ? { signalingToken: resolvedToken } : {}),
+    ...(secrets.selfHostedSignalingToken ? { selfHostedSignalingToken: secrets.selfHostedSignalingToken } : {}),
   }
 }
 
@@ -287,6 +296,20 @@ export function saveConfig(patch = {}) {
   if (patch.clearSignalingToken === true) {
     secretPatch.signalingToken = ''
     secretPatch.clearSignalingToken = true
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'selfHostedSignalingToken')) {
+    const incomingSelfTok = String(patch.selfHostedSignalingToken || '')
+    if (incomingSelfTok.trim()) {
+      secretPatch.selfHostedSignalingToken = incomingSelfTok
+    } else if (patch.clearSelfHostedSignalingToken === true) {
+      secretPatch.selfHostedSignalingToken = ''
+      secretPatch.clearSelfHostedSignalingToken = true
+    }
+    delete sanitized.selfHostedSignalingToken
+  }
+  if (patch.clearSelfHostedSignalingToken === true) {
+    secretPatch.selfHostedSignalingToken = ''
+    secretPatch.clearSelfHostedSignalingToken = true
   }
   if (Array.isArray(patch.customRelayServers)) {
     const credMap = {}
@@ -333,6 +356,7 @@ export function saveConfig(patch = {}) {
   delete sanitized.clientSecurityLockPassword
   delete sanitized.proxyPassword
   delete sanitized.signalingToken
+  delete sanitized.selfHostedSignalingToken
   delete sanitized.clearSignalingToken
   delete sanitized.clearAccountToken
   if (Object.keys(secretPatch).length > 0) {

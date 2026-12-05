@@ -59,3 +59,12 @@ export function rankDirectCandidateUrls(
   endpoints: Array<Partial<DirectConnectEndpoint> | string>,
   options?: { preferLanFirst?: boolean }
 ): RankedDirectCandidate[]
+
+export function computeVisualVerifyCode(idA?: string, idB?: string): string
+
+export function parsePairingInput(raw?: string): {
+  ok: boolean
+  host?: string
+  port?: number
+  code?: string
+}

@@ -18,6 +18,7 @@ class HostAgent {
     onPluginSessionState,
     onPluginSessionStopped,
     onPluginLog,
+    onLanPairCompleted,
     onPortData,
     onPortClosed,
     onMediaPacket,
@@ -33,6 +34,7 @@ class HostAgent {
     this.onPluginSessionState = onPluginSessionState || (() => {})
     this.onPluginSessionStopped = onPluginSessionStopped || (() => {})
     this.onPluginLog = onPluginLog || (() => {})
+    this.onLanPairCompleted = onLanPairCompleted || (() => {})
     this.onPortData = onPortData
     this.onPortClosed = onPortClosed
     this.onMediaPacket = onMediaPacket || (() => {})
@@ -97,6 +99,7 @@ class HostAgent {
           directConnectMod,
           tailscaleMod,
           pluginMgrMod,
+          localLanMod,
         ] = await Promise.all([
           this.ensureCoreSubsystems(),
           import('../runtime/subsystems/fileTransferEngine.mjs'),
@@ -112,6 +115,7 @@ class HostAgent {
           import('../shared/directConnect.mjs'),
           import('../runtime/subsystems/tailscaleService.mjs'),
           import('../runtime/subsystems/pluginManager.mjs'),
+          import('../runtime/subsystems/localLanHost.mjs'),
         ])
         return {
           ...core,
@@ -142,6 +146,8 @@ class HostAgent {
           peerTrust: peerTrustMod,
           directConnect: directConnectMod,
           tailscaleService: tailscaleMod,
+          localLanMod,
+          localLanHost: null,
         }
       })()
     }
@@ -1161,6 +1167,228 @@ class HostAgent {
     return subs.lanDiscovery.discoverLanSignalingServers(opts)
   }
 
+  async ensureLocalLanHost() {
+    const subs = await this.ensureSubsystems()
+    if (!subs.localLanHost) {
+      const cfg = subs.configStore.loadConfig()
+      const id = subs.peerTrust.loadOrCreateDeviceIdentity({
+        encryptSecret: subs.configStore.encryptSecret,
+        decryptSecret: subs.configStore.decryptSecret,
+      })
+      const ws = subs.peerTrust.getWorkspaceState()
+      subs.localLanHost = new subs.localLanMod.LocalLanHost({
+        deviceName: cfg.deviceName || os.hostname(),
+        osName: process.platform === 'darwin' ? 'macos' : process.platform === 'win32' ? 'windows' : 'linux',
+        publicKeyHex: id.publicKeyHex,
+        fingerprint: id.fingerprint,
+        workspaceId: ws?.configured ? ws.workspaceId : '',
+        accountId: cfg.account?.loggedIn ? String(cfg.account.accountId || '') : '',
+        allowLanDiscovery: cfg.allowLanDiscovery !== false,
+        peerTrust: subs.peerTrust,
+        configStore: subs.configStore,
+        onPairingCompleted: (info) => this.onLanPairCompleted(info),
+      })
+    }
+    return subs.localLanHost
+  }
+
+  async startLocalLanHost(opts = {}) {
+    try {
+      const host = await this.ensureLocalLanHost()
+      return await host.start(opts)
+    } catch (err) {
+      return { ok: false, running: false, error: err?.message || String(err) }
+    }
+  }
+
+  async lanHostStatus() {
+    try {
+      const host = await this.ensureLocalLanHost()
+      return host.getStatus()
+    } catch (err) {
+      return { ok: false, running: false, error: err?.message || String(err) }
+    }
+  }
+
+  async lanSetDiscoverable(enabled) {
+    const subs = await this.ensureSubsystems()
+    const val = Boolean(enabled)
+    subs.configStore.saveConfig({ allowLanDiscovery: val })
+    const host = await this.ensureLocalLanHost()
+    host.setMetadata({ allowLanDiscovery: val })
+    return host.getStatus()
+  }
+
+  async lanUpdateMetadata(patch = {}) {
+    const host = await this.ensureLocalLanHost()
+    host.setMetadata(patch || {})
+    return host.getStatus()
+  }
+
+  async lanCreatePairCode() {
+    const host = await this.ensureLocalLanHost()
+    if (!host.running) {
+      await host.start().catch(() => {})
+    }
+    return host.createPairingCode()
+  }
+
+  async lanClaimPairCode(opts = {}) {
+    const subs = await this.ensureSubsystems()
+    const host = await this.ensureLocalLanHost()
+    const parsed = subs.directConnect.parsePairingInput(opts.input || opts.code || '')
+    let targetHost = String(opts.host || parsed.host || '').trim()
+    let targetPort = Number(opts.port || parsed.port || 9446)
+    const code = String(opts.code || parsed.code || '').trim().toUpperCase()
+    if (!code) {
+      return { ok: false, error: '请输入合法的 6 位或 PLRS-XXXX-XXXX 配对码' }
+    }
+    if (!targetHost) {
+      // Auto-discover LAN hosts if user only typed bare code
+      const disc = await subs.lanDiscovery.discoverLanSignalingServers({ timeoutMs: 1200 }).catch(() => null)
+      const candidates = (disc?.servers || []).filter((s) => !s.isLocalHost)
+      for (const cand of candidates) {
+        const res = await host.claimRemotePairingCode({
+          host: cand.host,
+          port: cand.port,
+          code,
+          deviceName: opts.deviceName,
+        })
+        if (res?.ok) {
+          targetHost = cand.host
+          targetPort = cand.port
+          if (res.hostPublicKeyHex) {
+            subs.peerTrust.trustPeer({
+              publicKeyHex: res.hostPublicKeyHex,
+              name: res.hostName || cand.deviceName || cand.hostname,
+              os: res.hostOs || cand.os || 'macos',
+              source: 'lan-pairing',
+            })
+          }
+          if (res.inviteBundle) {
+            try {
+              subs.peerTrust.importDeviceCertificate(res.inviteBundle, {
+                encryptSecret: subs.configStore.encryptSecret,
+                decryptSecret: subs.configStore.decryptSecret,
+              })
+            } catch {
+              // ignore cert import errors
+            }
+          }
+          return {
+            ...res,
+            peers: subs.peerTrust.listTrustedPeers(),
+            workspace: subs.peerTrust.getWorkspaceState(),
+          }
+        }
+      }
+      return { ok: false, error: '未能在局域网内匹配到该配对码，请粘贴完整配对链接 (polaris-pair://...)' }
+    }
+
+    const res = await host.claimRemotePairingCode({
+      host: targetHost,
+      port: targetPort,
+      code,
+      deviceName: opts.deviceName,
+    })
+    if (res?.ok) {
+      if (res.hostPublicKeyHex) {
+        subs.peerTrust.trustPeer({
+          publicKeyHex: res.hostPublicKeyHex,
+          name: res.hostName || targetHost,
+          os: res.hostOs || 'macos',
+          source: 'lan-pairing',
+        })
+      }
+      if (res.inviteBundle) {
+        try {
+          subs.peerTrust.importDeviceCertificate(res.inviteBundle, {
+            encryptSecret: subs.configStore.encryptSecret,
+            decryptSecret: subs.configStore.decryptSecret,
+          })
+        } catch {
+          // ignore cert import errors
+        }
+      }
+      return {
+        ...res,
+        peers: subs.peerTrust.listTrustedPeers(),
+        workspace: subs.peerTrust.getWorkspaceState(),
+      }
+    }
+    return res
+  }
+
+  async networkDiagnose({ signalingUrl = '', customRelays = [] } = {}) {
+    const subs = await this.ensureSubsystems()
+    const [lanRes, tsRes, stunRes, sigProbe] = await Promise.all([
+      subs.lanDiscovery.discoverLanSignalingServers({ timeoutMs: 1200 }).catch(() => ({ ok: false, servers: [] })),
+      subs.tailscaleService.getTailscaleStatus({ polarisPort: 9446, probePolaris: true, timeoutMs: 1200 }).catch(() => ({
+        installed: false,
+        running: false,
+        peers: [],
+      })),
+      subs.nodeProber.probeStunServers(undefined, 1400).catch(() => ({ ok: false, servers: [] })),
+      (async () => {
+        const cleanUrl = String(signalingUrl || '').trim()
+        if (!cleanUrl) return { ok: false, rttMs: 0, error: 'not_configured' }
+        return subs.nodeProber.probeSingleNode({ id: 'active', name: 'Active Signaling', kind: 'cloud', url: cleanUrl }).catch(() => ({
+          ok: false,
+          rttMs: 0,
+          error: 'probe_failed',
+        }))
+      })(),
+    ])
+    const remoteLanPeers = (lanRes?.servers || []).filter((s) => !s.isLocalHost)
+    const tsOnlinePeers = (tsRes?.peers || []).filter((p) => p.online)
+    const stunOk = (stunRes?.servers || []).filter((s) => s.ok)
+    const customTurnCount = Array.isArray(customRelays) ? customRelays.filter((r) => r && r.enabled !== false).length : 0
+
+    return {
+      ok: true,
+      ts: Date.now(),
+      hops: {
+        lan: {
+          ok: remoteLanPeers.length > 0,
+          count: remoteLanPeers.length,
+          bestRttMs: remoteLanPeers[0]?.rttMs || null,
+          summary:
+            remoteLanPeers.length > 0
+              ? `发现 ${remoteLanPeers.length} 台同局域网 Polaris 设备（最快 ${remoteLanPeers[0]?.rttMs ?? 1} ms）`
+              : '同网段暂未发现其它在线 Polaris 设备',
+        },
+        tailscale: {
+          installed: Boolean(tsRes?.installed),
+          running: Boolean(tsRes?.running),
+          onlinePeers: tsOnlinePeers.length,
+          polarisPeers: tsOnlinePeers.filter((p) => p.polarisReachable).length,
+          summary: tsRes?.running
+            ? `Tailnet 已连接（${tsOnlinePeers.length} 台在线 / ${tsOnlinePeers.filter((p) => p.polarisReachable).length} 台 Polaris 可达）`
+            : tsRes?.installed
+              ? 'Tailscale 已安装但未连接'
+              : '未安装 Tailscale（不影响局域网/云端连接）',
+        },
+        stun: {
+          ok: stunOk.length > 0,
+          okCount: stunOk.length,
+          bestRttMs: stunOk[0]?.rttMs || null,
+          summary:
+            stunOk.length > 0
+              ? `${stunOk.length} 路 P2P STUN 探测畅通（最优 ${stunOk[0]?.name} ${stunOk[0]?.rttMs} ms）`
+              : 'UDP STUN 探测全部超时，公网环境可能存在严格 NAT',
+        },
+        signaling: {
+          ok: Boolean(sigProbe?.ok),
+          rttMs: sigProbe?.rttMs || null,
+          customTurnCount,
+          summary: sigProbe?.ok
+            ? `信令通道握手正常 (${sigProbe.rttMs} ms)${customTurnCount ? ` · 已挂接 ${customTurnCount} 路 TURN 兜底` : ''}`
+            : `信令通道不可达 (${sigProbe?.error || '未连接'})`,
+        },
+      },
+    }
+  }
+
   getMediaEnginePath() {
     if (process.platform === 'win32') {
       return path.join(this.appRoot, 'native', 'bin', 'easyremote-win-engine.exe')
@@ -1739,6 +1967,7 @@ class HostAgent {
       subs?.tmux?.dispose()
       subs?.chrome?.dispose()
       subs?.pluginManager?.dispose()
+      subs?.localLanHost?.dispose()
     }
     for (const id of this.localServers.keys()) this.stopLocalPortListener(id)
     for (const sock of this.remoteSockets.values()) sock.destroy()

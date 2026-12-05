@@ -723,6 +723,55 @@ export interface EasyRemoteNativeBridge {
   onPluginSessionState?: (cb: (payload: Record<string, any>) => void) => () => void
   onPluginSessionStopped?: (cb: (payload: { pluginId?: string; sessionId: string; reason?: string }) => void) => () => void
   onPluginLog?: (cb: (payload: { pluginId: string; ts: number; level: string; message: string }) => void) => () => void
+  lanHostStatus?: () => Promise<{
+    ok: boolean
+    running: boolean
+    externalServerDetected?: boolean
+    port: number
+    discoveryPort: number
+    allowLanDiscovery: boolean
+    lanIps: string[]
+    deviceName: string
+    fingerprint: string
+    clients: number
+    error?: string
+  }>
+  lanSetDiscoverable?: (enabled: boolean) => Promise<{ ok: boolean; allowLanDiscovery: boolean }>
+  lanCreatePairCode?: () => Promise<{
+    ok: boolean
+    code?: string
+    expiresAt?: number
+    hostIp?: string
+    port?: number
+    pairUri?: string
+    error?: string
+  }>
+  lanClaimPairCode?: (opts: { input?: string; host?: string; port?: number; code?: string; deviceName?: string }) => Promise<{
+    ok: boolean
+    hostName?: string
+    hostOs?: string
+    hostPublicKeyHex?: string
+    hostFingerprint?: string
+    workspaceId?: string
+    inviteBundle?: string
+    peers?: TrustedPeerRecord[]
+    workspace?: WorkspaceCaSummary
+    error?: string
+  }>
+  lanUpdateMetadata?: (patch: {
+    deviceName?: string
+    accountId?: string
+    workspaceId?: string
+    allowLanDiscovery?: boolean
+  }) => Promise<{ ok: boolean }>
+  networkDiagnose?: (opts?: { signalingUrl?: string; customRelays?: any[] }) => Promise<{
+    ok: boolean
+    ts?: number
+    hops?: Record<string, any>
+  }>
+  onLanPairCompleted?: (
+    cb: (payload: { deviceName: string; publicKeyHex: string; fingerprint?: string; inviteBundle?: string }) => void
+  ) => () => void
 }
 
 declare global {

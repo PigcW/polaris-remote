@@ -241,6 +241,30 @@ function registerIpcHandlers(deps) {
     getHostAgent().discoverLanSignaling(opts || {})
   )
 
+  ipcMain.handle(IPC_CHANNELS.LAN_HOST_STATUS, async () =>
+    getHostAgent().lanHostStatus()
+  )
+
+  ipcMain.handle(IPC_CHANNELS.LAN_SET_DISCOVERABLE, async (_ev, enabled) =>
+    getHostAgent().lanSetDiscoverable(Boolean(enabled))
+  )
+
+  ipcMain.handle(IPC_CHANNELS.LAN_CREATE_PAIR_CODE, async () =>
+    getHostAgent().lanCreatePairCode()
+  )
+
+  ipcMain.handle(IPC_CHANNELS.LAN_CLAIM_PAIR_CODE, async (_ev, opts) =>
+    getHostAgent().lanClaimPairCode(opts || {})
+  )
+
+  ipcMain.handle(IPC_CHANNELS.LAN_UPDATE_METADATA, async (_ev, patch) =>
+    getHostAgent().lanUpdateMetadata(patch || {})
+  )
+
+  ipcMain.handle(IPC_CHANNELS.NETWORK_DIAGNOSE, async (_ev, opts) =>
+    getHostAgent().networkDiagnose(opts || {})
+  )
+
   // ---------------------------------------------------------------------------
   // 2. Native Media, Capture, Displays & Window Controls
   // ---------------------------------------------------------------------------

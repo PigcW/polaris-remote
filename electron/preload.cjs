@@ -203,4 +203,11 @@ contextBridge.exposeInMainWorld('easyRemoteNative', {
   onPluginSessionState: (cb) => subscribe('native:pluginSessionState', cb),
   onPluginSessionStopped: (cb) => subscribe('native:pluginSessionStopped', cb),
   onPluginLog: (cb) => subscribe('native:pluginLog', cb),
+  lanHostStatus: () => ipcRenderer.invoke('native:lanHostStatus'),
+  lanSetDiscoverable: (enabled) => ipcRenderer.invoke('native:lanSetDiscoverable', enabled),
+  lanCreatePairCode: () => ipcRenderer.invoke('native:lanCreatePairCode'),
+  lanClaimPairCode: (opts) => ipcRenderer.invoke('native:lanClaimPairCode', opts),
+  lanUpdateMetadata: (patch) => ipcRenderer.invoke('native:lanUpdateMetadata', patch),
+  networkDiagnose: (opts) => ipcRenderer.invoke('native:networkDiagnose', opts),
+  onLanPairCompleted: (cb) => subscribe('native:lanPairCompleted', cb),
 })
