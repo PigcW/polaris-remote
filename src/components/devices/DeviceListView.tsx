@@ -31,10 +31,8 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
   const {
     devices,
     deviceSnapshots,
-    refreshDeviceSnapshot,
     selectedDeviceId,
     setSelectedDeviceId,
-    activeSession,
     startSession,
     startLocalLoopbackStream,
     openDesktopInNewWindow,
@@ -85,32 +83,6 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
     () => visibleDevices.filter((d) => d.status === 'online' || d.status === 'controlled').length,
     [visibleDevices]
   )
-
-  const snapshotTargetIdsKey = useMemo(
-    () =>
-      visibleDevices
-        .filter((d) => d.isLocal || (d.isLivePeer && d.status === 'online' && d.isSameAccount))
-        .map((d) => d.id)
-        .join('|'),
-    [visibleDevices]
-  )
-
-  useEffect(() => {
-    if (activeSession) return
-    const ids = snapshotTargetIdsKey ? snapshotTargetIdsKey.split('|') : []
-    if (ids.length === 0) return
-
-    const pullVisibleSnapshots = () => {
-      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
-      ids.forEach((id) => {
-        void refreshDeviceSnapshot(id)
-      })
-    }
-
-    pullVisibleSnapshots()
-    const timer = window.setInterval(pullVisibleSnapshots, 300_000)
-    return () => window.clearInterval(timer)
-  }, [activeSession, refreshDeviceSnapshot, snapshotTargetIdsKey])
 
   useEffect(() => {
     if (!contextMenu) return

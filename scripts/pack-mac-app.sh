@@ -80,6 +80,10 @@ for bin in \
   echo "  [OK] $(basename "$bin") -> minos $minos"
 done
 
+echo "1c) 校验原生媒体引擎可在本机 dyld 正常启动 (--probe)..."
+"$ROOT_DIR/native/bin/easyremote-media-engine" --probe >/dev/null
+echo "  [OK] easyremote-media-engine --probe"
+
 echo "2) 构建前端生产包 (版本: $RESOLVED_EDITION · 默认云端信令: $DEFAULT_CLOUD_SIGNAL)..."
 POLARIS_EDITION="$RESOLVED_EDITION" \
 VITE_DEFAULT_SIGNALING_URL="$DEFAULT_CLOUD_SIGNAL" \

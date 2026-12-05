@@ -349,7 +349,7 @@ export const SettingsModal: React.FC = () => {
                       <div>
                         <div className="font-medium text-[var(--er-text)]">自动创建虚拟屏</div>
                         <div className="text-[12px] text-[var(--er-text-3)]">
-                          发起远程时将创建虚拟屏，远程断开后被控端恢复原状
+                          发起远程时将创建虚拟屏，远程断开后被控端恢复原状（注意：macOS 虚拟屏可能阻断苹果「通用控制」边缘跨屏，双 Mac 协同建议关闭）
                         </div>
                       </div>
                       <Toggle

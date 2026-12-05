@@ -25,6 +25,7 @@ const { HostAgent } = require('./hostAgent.cjs')
 const { IPC_EVENTS } = require('../shared/ipcChannels.cjs')
 const { registerIpcHandlers } = require('./ipc/registerIpcHandlers.cjs')
 const { createPolarisUpdater } = require('./updater.cjs')
+const { resolvePowerSaveBlockerMode } = require('./powerPolicy.cjs')
 
 if (process.platform === 'darwin') {
   app.commandLine.appendSwitch(
@@ -36,12 +37,13 @@ if (process.platform === 'darwin') {
 let mainWindow = null
 let tray = null
 let isQuitting = false
-let secondScreenWakeLockId = null
 const activeVirtualDisplayIds = new Set()
 
 const mainState = {
   closeAction: 'hide',
+  preventSleepRequested: false,
   sleepBlockerId: null,
+  sleepBlockerMode: null,
   selectedMonitorIndex: 0,
   lastClipboardHash: '',
   localUnlockShortcut: 'CommandOrControl+Alt+P',
@@ -94,6 +96,7 @@ function computeLowPowerState() {
 
 function syncPowerMode(forceBroadcast = false) {
   const next = computeLowPowerState()
+  syncPowerSaveBlocker()
   if (mainWindow && !mainWindow.isDestroyed()) {
     try {
       mainWindow.webContents.setBackgroundThrottling(Boolean(next.lowPower))
@@ -107,17 +110,39 @@ function syncPowerMode(forceBroadcast = false) {
   }
 }
 
-function syncSecondScreenWakeLock() {
-  if (activeVirtualDisplayIds.size > 0) {
-    if (secondScreenWakeLockId === null || !powerSaveBlocker.isStarted(secondScreenWakeLockId)) {
-      secondScreenWakeLockId = powerSaveBlocker.start('prevent-display-sleep')
-    }
-  } else if (secondScreenWakeLockId !== null) {
-    if (powerSaveBlocker.isStarted(secondScreenWakeLockId)) {
-      powerSaveBlocker.stop(secondScreenWakeLockId)
-    }
-    secondScreenWakeLockId = null
+function syncPowerSaveBlocker() {
+  const hasActiveMediaStream = Boolean(hostAgent?.mediaStreams && hostAgent.mediaStreams.size > 0)
+  const hasActiveSession =
+    (Number(mainState.trayStatus.activeControlledCount) || 0) > 0 ||
+    (Number(mainState.trayStatus.activeControllingCount) || 0) > 0 ||
+    hasActiveMediaStream
+  const desiredMode = resolvePowerSaveBlockerMode({
+    preventSleepRequested: Boolean(mainState.preventSleepRequested),
+    hasActiveSession,
+    hasVirtualDisplay: activeVirtualDisplayIds.size > 0,
+  })
+  if (
+    mainState.sleepBlockerMode === desiredMode &&
+    (desiredMode === null || (mainState.sleepBlockerId !== null && powerSaveBlocker.isStarted(mainState.sleepBlockerId)))
+  ) {
+    return mainState.sleepBlockerMode
   }
+  if (mainState.sleepBlockerId !== null) {
+    if (powerSaveBlocker.isStarted(mainState.sleepBlockerId)) {
+      powerSaveBlocker.stop(mainState.sleepBlockerId)
+    }
+    mainState.sleepBlockerId = null
+    mainState.sleepBlockerMode = null
+  }
+  if (desiredMode) {
+    mainState.sleepBlockerId = powerSaveBlocker.start(desiredMode)
+    mainState.sleepBlockerMode = desiredMode
+  }
+  return mainState.sleepBlockerMode
+}
+
+function syncSecondScreenWakeLock() {
+  return syncPowerSaveBlocker()
 }
 let hostAgent = null
 let embeddedDaemon = null
@@ -974,6 +999,7 @@ app.whenReady().then(async () => {
     closeDrawOverlay,
     updateClipboardMonitor,
     syncSecondScreenWakeLock,
+    syncPowerSaveBlocker,
     updateTrayStatus,
     updater: polarisUpdater,
   })
@@ -1067,10 +1093,13 @@ app.on('before-quit', async () => {
   await hostAgent?.dispose()
   embeddedService?.stop()
   embeddedDaemon?.stop()
-  syncSecondScreenWakeLock()
+  mainState.preventSleepRequested = false
+  syncPowerSaveBlocker()
   if (mainState.sleepBlockerId !== null && powerSaveBlocker.isStarted(mainState.sleepBlockerId)) {
     powerSaveBlocker.stop(mainState.sleepBlockerId)
   }
+  mainState.sleepBlockerId = null
+  mainState.sleepBlockerMode = null
 })
 
 app.on('window-all-closed', () => {

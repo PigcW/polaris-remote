@@ -11,6 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import WebSocket from '../node_modules/ws/index.js'
 import { createPlatformProvider } from '../runtime/native/platformProvider.mjs'
 import { FrameWindow } from '../runtime/subsystems/chromeController.mjs'
+import { getLocalIpv4Info } from '../runtime/subsystems/lanDiscovery.mjs'
 import { scanListeningPorts } from '../runtime/subsystems/portScanner.mjs'
 import { RustPtyClient } from '../runtime/subsystems/rustPtyClient.mjs'
 import { TmuxController } from '../runtime/subsystems/tmuxController.mjs'
@@ -2345,6 +2346,58 @@ async function testSessionLifecycleHardening(tempHome) {
   console.log('[PASS] 13. Session enter/exit hardening (HostAgent generation mutex, fullscreen queue & adaptive audio)')
 }
 
+function testUniversalControlCoexistenceAndIdleHygiene() {
+  const { resolvePowerSaveBlockerMode } = require('../electron/powerPolicy.cjs')
+
+  // 1. Power-save policy keeps display sleep unlocked while idle (prevents NoDisplaySleepAssertion conflicts)
+  assert.equal(
+    resolvePowerSaveBlockerMode({ preventSleepRequested: true, hasActiveSession: false, hasVirtualDisplay: false }),
+    'prevent-app-suspension'
+  )
+  assert.equal(
+    resolvePowerSaveBlockerMode({ preventSleepRequested: false, hasActiveSession: false, hasVirtualDisplay: false }),
+    null
+  )
+  assert.equal(
+    resolvePowerSaveBlockerMode({ preventSleepRequested: true, hasActiveSession: true, hasVirtualDisplay: false }),
+    'prevent-display-sleep'
+  )
+  assert.equal(
+    resolvePowerSaveBlockerMode({ preventSleepRequested: false, hasActiveSession: true, hasVirtualDisplay: false }),
+    null
+  )
+  assert.equal(
+    resolvePowerSaveBlockerMode({ preventSleepRequested: false, hasActiveSession: false, hasVirtualDisplay: true }),
+    'prevent-display-sleep'
+  )
+
+  // 2. LAN discovery filters out awdl/llw/utun and avoids spraying 255.255.255.255 when subnet broadcast exists
+  const info = getLocalIpv4Info({
+    en0: [{ address: '192.168.1.10', netmask: '255.255.255.0', family: 'IPv4', internal: false }],
+    awdl0: [{ address: '169.254.1.2', netmask: '255.255.0.0', family: 'IPv4', internal: false }],
+    llw0: [{ address: '169.254.2.3', netmask: '255.255.0.0', family: 'IPv4', internal: false }],
+    utun3: [{ address: '100.64.0.2', netmask: '255.255.255.255', family: 'IPv4', internal: false }],
+    lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', internal: true }],
+  })
+  assert.equal(info.localIps.has('192.168.1.10'), true)
+  assert.equal(info.localIps.has('169.254.1.2'), false)
+  assert.equal(info.localIps.has('100.64.0.2'), false)
+  assert.equal(info.broadcastTargets.includes('192.168.1.255'), true)
+  assert.equal(info.broadcastTargets.includes('255.255.255.255'), false)
+  assert.equal(info.broadcastTargets.some((ip) => ip.startsWith('169.254.') || ip.startsWith('100.64.')), false)
+
+  // 3. Swift media engine uses C-ABI CMTimeMake (no macOS 27 SDK overlay symbol) & DeviceListView does not poll idle snapshots
+  const swiftSrc = fs.readFileSync(path.join(ROOT, 'native', 'macos', 'EasyRemoteMediaEngine.swift'), 'utf8')
+  assert.equal(swiftSrc.includes('CMTime(value:'), false, 'EasyRemoteMediaEngine must use CMTimeMake instead of CMTime(value:timescale:)')
+  assert.ok(swiftSrc.includes('CMTimeMake(value:'))
+
+  const listViewSrc = fs.readFileSync(path.join(ROOT, 'src', 'components', 'devices', 'DeviceListView.tsx'), 'utf8')
+  assert.equal(listViewSrc.includes('pullVisibleSnapshots'), false)
+  assert.equal(/refreshDeviceSnapshot/.test(listViewSrc), false)
+
+  console.log('[PASS] 14. macOS Universal Control coexistence & idle hygiene (power policy, awdl/STUN/snapshot & CMTimeMake)')
+}
+
 async function main() {
   const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'er-contract-test-'))
   try {
@@ -2361,6 +2414,7 @@ async function main() {
     await testPhase3DaemonWindowsFecAndRelayScheduler(tempHome)
     await testZeroServerFoundation(tempHome)
     await testSessionLifecycleHardening(tempHome)
+    testUniversalControlCoexistenceAndIdleHygiene()
     console.log('ALL CONTRACT & REGRESSION TESTS PASSED!')
   } finally {
     fs.rmSync(tempHome, { recursive: true, force: true })

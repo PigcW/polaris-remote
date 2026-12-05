@@ -43,6 +43,7 @@ function registerIpcHandlers(deps) {
     closeDrawOverlay,
     updateClipboardMonitor,
     syncSecondScreenWakeLock,
+    syncPowerSaveBlocker,
     updateTrayStatus,
     updater,
   } = deps
@@ -243,13 +244,17 @@ function registerIpcHandlers(deps) {
   // ---------------------------------------------------------------------------
   // 2. Native Media, Capture, Displays & Window Controls
   // ---------------------------------------------------------------------------
-  ipcMain.handle(IPC_CHANNELS.START_NATIVE_MEDIA_STREAM, async (_ev, opts) =>
-    getHostAgent().startNativeMediaStream(opts || {})
-  )
+  ipcMain.handle(IPC_CHANNELS.START_NATIVE_MEDIA_STREAM, async (_ev, opts) => {
+    const res = await getHostAgent().startNativeMediaStream(opts || {})
+    syncPowerSaveBlocker?.()
+    return res
+  })
 
-  ipcMain.handle(IPC_CHANNELS.STOP_NATIVE_MEDIA_STREAM, async (_ev, streamId) =>
-    getHostAgent().stopNativeMediaStream(streamId)
-  )
+  ipcMain.handle(IPC_CHANNELS.STOP_NATIVE_MEDIA_STREAM, async (_ev, streamId) => {
+    const res = await getHostAgent().stopNativeMediaStream(streamId)
+    syncPowerSaveBlocker?.()
+    return res
+  })
 
   ipcMain.handle(IPC_CHANNELS.REQUEST_NATIVE_KEYFRAME, async (_ev, streamId) =>
     getHostAgent().requestNativeKeyframe(streamId)
@@ -1106,15 +1111,9 @@ function registerIpcHandlers(deps) {
   // 6. Power Management & Local Action Loopback Token
   // ---------------------------------------------------------------------------
   ipcMain.handle(IPC_CHANNELS.SET_PREVENT_SLEEP, async (_ev, enabled) => {
-    if (enabled) {
-      if (state.sleepBlockerId === null || !powerSaveBlocker.isStarted(state.sleepBlockerId)) {
-        state.sleepBlockerId = powerSaveBlocker.start('prevent-display-sleep')
-      }
-    } else if (state.sleepBlockerId !== null && powerSaveBlocker.isStarted(state.sleepBlockerId)) {
-      powerSaveBlocker.stop(state.sleepBlockerId)
-      state.sleepBlockerId = null
-    }
-    return { ok: true, active: state.sleepBlockerId !== null }
+    state.preventSleepRequested = Boolean(enabled)
+    const mode = typeof syncPowerSaveBlocker === 'function' ? syncPowerSaveBlocker() : null
+    return { ok: true, active: state.sleepBlockerId !== null, mode }
   })
 
   ipcMain.handle(IPC_CHANNELS.LOCK_SCREEN, async () => getHostAgent().lockScreen())

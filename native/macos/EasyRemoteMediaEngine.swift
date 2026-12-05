@@ -86,7 +86,7 @@ final class FrameEmitter: @unchecked Sendable {
   private let startNs = DispatchTime.now().uptimeNanoseconds
 
   var elapsedTime: CMTime {
-    CMTime(value: Int64(DispatchTime.now().uptimeNanoseconds - startNs), timescale: 1_000_000_000)
+    CMTimeMake(value: Int64(DispatchTime.now().uptimeNanoseconds - startNs), timescale: 1_000_000_000)
   }
 
   func emit(packetType: UInt8, codecId: UInt8, payload: Data, pts: CMTime? = nil) {
@@ -232,7 +232,7 @@ final class VideoToolboxEncoder {
     defer { sessionLock.unlock() }
     guard let sess = session else { return }
     let pts = emitter.elapsedTime
-    let dur = CMTime(value: 1, timescale: frameRate)
+    let dur = CMTimeMake(value: 1, timescale: frameRate)
 
     var frameProps: CFDictionary?
     if forceKeyframeNext {
@@ -907,7 +907,7 @@ struct EasyRemoteMediaEngineMain {
       if opts.audioOnly {
         cfg.width = 64
         cfg.height = 64
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: 2)
+        cfg.minimumFrameInterval = CMTimeMake(value: 1, timescale: 2)
         cfg.showsCursor = false
         cfg.capturesAudio = true
       } else {
@@ -923,7 +923,7 @@ struct EasyRemoteMediaEngineMain {
         }
         cfg.width = capW
         cfg.height = capH
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: Int32(opts.fps))
+        cfg.minimumFrameInterval = CMTimeMake(value: 1, timescale: Int32(opts.fps))
         cfg.showsCursor = opts.showsCursor
         cfg.capturesAudio = opts.captureAudio
         if #available(macOS 14.0, *), opts.codec != "jpeg" {
@@ -1046,7 +1046,7 @@ struct EasyRemoteMediaEngineMain {
           vtEncoder?.updateBitrateAndFps(bitrate: newBr, fps: newFps)
           var needStreamUpdate = false
           if let f = newFps, !opts.audioOnly {
-            cfg.minimumFrameInterval = CMTime(value: 1, timescale: max(5, min(144, f)))
+            cfg.minimumFrameInterval = CMTimeMake(value: 1, timescale: max(5, min(144, f)))
             needStreamUpdate = true
           }
           if let rw = newW, let rh = newH, rw > 0, rh > 0, !opts.audioOnly {

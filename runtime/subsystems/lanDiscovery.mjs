@@ -11,23 +11,41 @@ function intToIpv4(num) {
   return [(num >>> 24) & 255, (num >>> 16) & 255, (num >>> 8) & 255, num & 255].join('.')
 }
 
-function getLocalIpv4Info() {
-  const ifaces = os.networkInterfaces()
+const IGNORED_DISCOVERY_IFACE_PREFIXES = ['awdl', 'llw', 'utun', 'anpi', 'bridge', 'p2p', 'ap', 'lo']
+
+export function isDiscoveryEligibleInterface(ifaceName = '', ipv4Address = '') {
+  const cleanName = String(ifaceName || '').trim().toLowerCase()
+  if (IGNORED_DISCOVERY_IFACE_PREFIXES.some((prefix) => cleanName.startsWith(prefix))) {
+    return false
+  }
+  const cleanIp = String(ipv4Address || '').trim()
+  if (!cleanIp) return false
+  if (cleanIp.startsWith('169.254.') || cleanIp.startsWith('198.18.') || cleanIp.startsWith('198.19.')) {
+    return false
+  }
+  return true
+}
+
+export function getLocalIpv4Info(ifaces = os.networkInterfaces()) {
   const localIps = new Set()
-  const broadcasts = new Set(['255.255.255.255'])
-  for (const entries of Object.values(ifaces)) {
+  const subnetBroadcasts = new Set()
+  for (const [ifaceName, entries] of Object.entries(ifaces || {})) {
     for (const info of entries || []) {
-      if (info.family !== 'IPv4' || info.internal) continue
+      const isV4 = info.family === 'IPv4' || info.family === 4
+      if (!isV4 || info.internal) continue
+      if (!isDiscoveryEligibleInterface(ifaceName, info.address)) continue
       localIps.add(info.address)
       const ipInt = ipv4ToInt(info.address)
       const maskInt = ipv4ToInt(info.netmask)
-      if (ipInt && maskInt) {
+      if (ipInt && maskInt && maskInt !== 0xffffffff) {
         const bcast = ((ipInt & maskInt) | (~maskInt >>> 0)) >>> 0
-        broadcasts.add(intToIpv4(bcast))
+        subnetBroadcasts.add(intToIpv4(bcast))
       }
     }
   }
-  return { localIps, broadcastTargets: Array.from(broadcasts) }
+  const broadcastTargets =
+    subnetBroadcasts.size > 0 ? Array.from(subnetBroadcasts) : ['255.255.255.255']
+  return { localIps, broadcastTargets }
 }
 
 /**

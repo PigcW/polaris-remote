@@ -1809,10 +1809,16 @@ export const AppProvider: React.FC<{
   useEffect(() => {
     if (!signalingConnected) return
     const timer = window.setInterval(() => {
-      for (const slot of sessionPoolRef.current.list()) {
+      const activeSlots = sessionPoolRef.current.list()
+      if (activeSlots.length === 0 && controlledSessionsRef.current.length === 0) {
+        return
+      }
+      for (const slot of activeSlots) {
         slot.runtime.rtc.prefetchIceCredentials(true).catch(() => {})
       }
-      hostRtcRef.current?.prefetchIceCredentials(true).catch(() => {})
+      if (controlledSessionsRef.current.length > 0) {
+        hostRtcRef.current?.prefetchIceCredentials(true).catch(() => {})
+      }
     }, 9.5 * 60 * 1000)
     return () => window.clearInterval(timer)
   }, [signalingConnected])
@@ -2966,6 +2972,7 @@ export const AppProvider: React.FC<{
         // Same-account unattended control (or verified assist-code match): auto-accept like UURemote.
         if (msg.autoAccept && (!isSameAccount || curSettings.allowSameAccountControl)) {
           if (isElectronRuntime) {
+            ensureStunProbedLazily()
             if (activeHostSessionIdRef.current && activeHostSessionIdRef.current !== msg.sessionId) {
               teardownHostSession('takeover_handoff')
             }
@@ -3046,6 +3053,7 @@ export const AppProvider: React.FC<{
               })
             }
             if (isElectronRuntime) {
+              ensureStunProbedLazily()
               if (activeHostSessionIdRef.current && activeHostSessionIdRef.current !== msg.sessionId) {
                 teardownHostSession('takeover_handoff')
               }
@@ -4181,6 +4189,7 @@ export const AppProvider: React.FC<{
       const req = incomingRequest
       const client = signalingRef.current
       if (accept) {
+        ensureStunProbedLazily()
         try {
           if (!isElectronRuntime || !screenRecordingGrantedRef.current) {
             await hostRtcRef.current?.preacquireDisplayStream()
@@ -4689,6 +4698,7 @@ export const AppProvider: React.FC<{
       syncActiveSlotToUi()
 
       const targetCid = device.clientId!
+      ensureStunProbedLazily()
       void (async () => {
         let peerAuth: Record<string, any> | undefined
         if (window.easyRemoteNative?.peerSignChallenge) {
@@ -6339,23 +6349,36 @@ export const AppProvider: React.FC<{
   useEffect(() => {
     if (!window.easyRemoteNative?.discoverLanSignaling) return
     const timer = window.setTimeout(() => {
+      if (signalingRef.current?.connected) {
+        lanDiscoveryBootDoneRef.current = true
+        return
+      }
+      const curUrl = String(settingsRef.current.signalingUrl || '')
+      const isLanOrLocalUrl = /^ws:\/\/(localhost|127\.0\.0\.1|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(
+        curUrl
+      )
+      if (!isLanOrLocalUrl) {
+        lanDiscoveryBootDoneRef.current = true
+        return
+      }
       if (!lanDiscoveryBootDoneRef.current) {
         lanDiscoveryBootDoneRef.current = true
         discoverLanSignaling({ autoSwitch: false, silent: true })
         return
       }
-      if (!signalingRef.current?.connected) {
-        discoverLanSignaling({ autoSwitch: false, silent: true })
-      }
+      discoverLanSignaling({ autoSwitch: false, silent: true })
     }, 1200)
     return () => window.clearTimeout(timer)
   }, [discoverLanSignaling, settings.account?.loggedIn, settings.account?.accountId])
+
+  const lastStunProbeAtRef = useRef(0)
 
   const probeAndSelectBestStun = useCallback(
     async (silent = true) => {
       const bridge = window.easyRemoteNative
       if (!bridge?.probeStunServers) return null
       try {
+        lastStunProbeAtRef.current = Date.now()
         const res = await bridge.probeStunServers()
         if (res?.ok && Array.isArray(res.servers)) {
           setStunProbeResults(res.servers)
@@ -6386,18 +6409,10 @@ export const AppProvider: React.FC<{
     [pushToast]
   )
 
-  useEffect(() => {
+  const ensureStunProbedLazily = useCallback(() => {
     if (!window.easyRemoteNative?.probeStunServers) return
-    const bootTimer = window.setTimeout(() => {
-      probeAndSelectBestStun(true)
-    }, 1800)
-    const periodicTimer = window.setInterval(() => {
-      if (appLowPowerRef.current) return
-      probeAndSelectBestStun(true)
-    }, 300_000)
-    return () => {
-      window.clearTimeout(bootTimer)
-      window.clearInterval(periodicTimer)
+    if (Date.now() - lastStunProbeAtRef.current > 30 * 60_000) {
+      void probeAndSelectBestStun(true)
     }
   }, [probeAndSelectBestStun])
 
