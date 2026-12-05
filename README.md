@@ -35,6 +35,8 @@
 </p>
 
 <p>
+  <a href="https://polaris-remote.pages.dev"><strong>官网与产品介绍</strong></a> &nbsp;·&nbsp;
+  <a href="https://github.com/ehomekevin/polaris-remote/releases/latest/download/Polaris-macOS-arm64.dmg"><strong>下载 macOS 版 (.dmg)</strong></a> &nbsp;·&nbsp;
   <a href="#核心能力">核心能力</a> &nbsp;·&nbsp;
   <a href="#为什么选择-polaris">方案对比</a> &nbsp;·&nbsp;
   <a href="#架构与传输拓扑">架构拓扑</a> &nbsp;·&nbsp;

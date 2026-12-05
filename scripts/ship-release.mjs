@@ -259,11 +259,16 @@ async function main() {
   const ecsHost = String(flags['ecs-host'] || process.env.POLARIS_ECS_HOST || '').trim()
   const endpoint = String(flags.endpoint || process.env.POLARIS_ENDPOINT || '').replace(/\/+$/, '')
   const remoteDir = String(flags['remote-dir'] || '~/easyremote-build').trim()
+  const githubRepo = String(
+    flags['github-repo'] || process.env.POLARIS_UPDATE_GITHUB_REPO || 'ehomekevin/polaris-remote'
+  ).trim()
   const storageFlag = String(flags.storage || process.env.POLARIS_RELEASE_STORAGE || 'auto')
     .trim()
     .toLowerCase()
   const ossCfg = resolveOssConfig(process.env, { preferPublic: true })
-  const useOss = storageFlag === 'oss' || (storageFlag === 'auto' && ossCfg.configured)
+  const useGithub = storageFlag === 'github'
+  const useOss = !useGithub && (storageFlag === 'oss' || (storageFlag === 'auto' && ossCfg.configured))
+  const resolvedStorage = useGithub ? 'github' : useOss ? 'oss' : 'ecs'
   const executeLive = Boolean(flags.yes)
 
   if (storageFlag === 'oss' && !ossCfg.configured) {
@@ -271,10 +276,13 @@ async function main() {
       'Missing OSS release config: set POLARIS_OSS_BUCKET, POLARIS_OSS_REGION, POLARIS_OSS_ACCESS_KEY_ID, POLARIS_OSS_ACCESS_KEY_SECRET'
     )
   }
-  if (!buildHost || !endpoint || (!useOss && !ecsHost)) {
+  if (!buildHost || (!useGithub && (!endpoint || (!useOss && !ecsHost)))) {
     throw new Error(
-      'Missing release target config: set POLARIS_BUILD_HOST, POLARIS_ENDPOINT, and either POLARIS_OSS_* or POLARIS_ECS_HOST (via ~/.polaris-release/release.env or CLI flags)'
+      'Missing release target config: set POLARIS_BUILD_HOST, POLARIS_ENDPOINT, and either --storage github, POLARIS_OSS_*, or POLARIS_ECS_HOST'
     )
+  }
+  if (useGithub && (!githubRepo || !githubRepo.includes('/'))) {
+    throw new Error(`Invalid --github-repo: ${githubRepo}`)
   }
   if (!isValidVersion(version) || !isValidVersion(minSupported)) {
     throw new Error(`Invalid version/min-supported: ${version} / ${minSupported}`)
@@ -301,8 +309,16 @@ async function main() {
   const dmgOssKey = `${ossCfg.releasePrefix}${dmgName}`
   const dmgAliasOssKey = `${ossCfg.releasePrefix}${dmgAliasName}`
   const zipOssKey = `${ossCfg.releasePrefix}${zipName}`
-  const downloadUrl = useOss ? buildPublicObjectUrl(ossCfg, dmgOssKey) : `${endpoint}/downloads/${dmgName}`
-  const aliasUrl = useOss ? buildPublicObjectUrl(ossCfg, dmgAliasOssKey) : `${endpoint}/downloads/${dmgAliasName}`
+  const downloadUrl = useGithub
+    ? `https://github.com/${githubRepo}/releases/download/v${version}/${dmgName}`
+    : useOss
+      ? buildPublicObjectUrl(ossCfg, dmgOssKey)
+      : `${endpoint}/downloads/${dmgName}`
+  const aliasUrl = useGithub
+    ? `https://github.com/${githubRepo}/releases/latest/download/${dmgAliasName}`
+    : useOss
+      ? buildPublicObjectUrl(ossCfg, dmgAliasOssKey)
+      : `${endpoint}/downloads/${dmgAliasName}`
   const localDistApp = path.join(REPO_ROOT, 'dist-app')
   const localDmgPath = path.join(localDistApp, dmgName)
   const localZipPath = path.join(localDistApp, zipName)
@@ -311,13 +327,14 @@ async function main() {
   const summary = {
     mode: executeLive ? 'LIVE_EXECUTE' : 'DRY_RUN',
     edition: releaseEdition,
-    storage: useOss ? 'oss' : 'ecs',
+    storage: resolvedStorage,
     version,
     minSupported,
     notes,
-    endpoint,
+    endpoint: endpoint || null,
     downloadUrl,
     aliasUrl,
+    ...(useGithub ? { githubRepo } : {}),
     ...(useOss
       ? {
           ossBucket: ossCfg.bucket,
@@ -334,10 +351,14 @@ async function main() {
       `2. Aqua GUI LaunchAgent on ${buildHost}: pack Polaris.app + codesign + Apple notarize + ULMO DMG (${dmgName}) + codesign/notarize/staple DMG`,
       `3. Pull ${dmgName} & ${zipName} to local dist-app/ and verify SHA-256 + spctl`,
       `4. Sign Ed25519 update manifest -> ${manifestOutPath}`,
-      useOss
-        ? `5. Stream-upload ${dmgName}, ${dmgAliasName}, ${zipName} -> Aliyun OSS (${ossCfg.bucket}/${ossCfg.releasePrefix})`
-        : `5. Upload ${dmgName}, ${dmgAliasName}, ${zipName} to ${ecsHost}:/opt/easyremote/downloads/ via ${buildHost}`,
-      `6. POST ${endpoint}/api/v1/admin/update/publish and verify HTTP 200 + Range 206 + Ed25519 signature`,
+      useGithub
+        ? `5. Publish ${dmgName}, ${dmgAliasName}, ${zipName}, manifest-${version}.json -> GitHub Release v${version} (${githubRepo})`
+        : useOss
+          ? `5. Stream-upload ${dmgName}, ${dmgAliasName}, ${zipName} -> Aliyun OSS (${ossCfg.bucket}/${ossCfg.releasePrefix})`
+          : `5. Upload ${dmgName}, ${dmgAliasName}, ${zipName} to ${ecsHost}:/opt/easyremote/downloads/ via ${buildHost}`,
+      useGithub && !endpoint
+        ? `6. Verify GitHub Release asset HTTP 200 + Range 206 + manifest signature`
+        : `6. POST ${endpoint}/api/v1/admin/update/publish and verify HTTP 200 + Range 206 + Ed25519 signature`,
     ],
   }
 
@@ -420,7 +441,46 @@ async function main() {
     manifestOutPath,
   ])
 
-  if (useOss) {
+  if (useGithub) {
+    console.log(`[ship-release] 5/6 Uploading release artifacts to GitHub Releases (${githubRepo} v${version})...`)
+    const localAliasPath = path.join(localDistApp, dmgAliasName)
+    fs.copyFileSync(localDmgPath, localAliasPath)
+    const releaseTag = `v${version}`
+    const relNotes = `${notes}\n\n- 文件名：\`${dmgName}\`（以及固定最新链接 \`${dmgAliasName}\`）\n- SHA-256：\`${localSha}\``
+    const existsCheck = spawnSync('gh', ['release', 'view', releaseTag, '-R', githubRepo], { encoding: 'utf8' })
+    if (existsCheck.status === 0) {
+      runOrThrow('gh', [
+        'release',
+        'upload',
+        releaseTag,
+        '-R',
+        githubRepo,
+        '--clobber',
+        localDmgPath,
+        localAliasPath,
+        localZipPath,
+        manifestOutPath,
+      ])
+      runOrThrow('gh', ['release', 'edit', releaseTag, '-R', githubRepo, '--latest', '--notes', relNotes])
+    } else {
+      runOrThrow('gh', [
+        'release',
+        'create',
+        releaseTag,
+        '-R',
+        githubRepo,
+        '--title',
+        `北极星 Polaris v${version}`,
+        '--notes',
+        relNotes,
+        '--latest',
+        localDmgPath,
+        localAliasPath,
+        localZipPath,
+        manifestOutPath,
+      ])
+    }
+  } else if (useOss) {
     console.log(`[ship-release] 5/6 Streaming artifacts directly to Aliyun OSS (${ossCfg.bucket}/${ossCfg.releasePrefix})...`)
     const artifactAcl = ossCfg.objectAcl || ''
     await putObjectFile(ossCfg, {
@@ -458,36 +518,46 @@ async function main() {
   }
 
   console.log(`[ship-release] 6/6 Publishing signed manifest & running live verification...`)
-  const adminToken =
-    String(flags.token || process.env.POLARIS_ADMIN_TOKEN || process.env.EASYREMOTE_AUTH_TOKEN || '').trim() ||
-    (ecsHost ? readEcsAdminToken(buildHost, ecsHost) : '')
-  if (!adminToken) {
-    throw new Error('Could not resolve EASYREMOTE_AUTH_TOKEN from env or ECS .env')
-  }
+  let healthJson = null
+  if (endpoint) {
+    const adminToken =
+      String(flags.token || process.env.POLARIS_ADMIN_TOKEN || process.env.EASYREMOTE_AUTH_TOKEN || '').trim() ||
+      (ecsHost ? readEcsAdminToken(buildHost, ecsHost) : '')
+    if (!adminToken) {
+      throw new Error('Could not resolve EASYREMOTE_AUTH_TOKEN from env or ECS .env')
+    }
 
-  runOrThrow(
-    'node',
-    [
-      path.join(REPO_ROOT, 'scripts', 'release-update.mjs'),
-      'publish',
-      '--manifest',
-      manifestOutPath,
-      '--endpoint',
-      endpoint,
-      '--yes',
-    ],
-    { env: { EASYREMOTE_AUTH_TOKEN: adminToken } }
-  )
-
-  const healthRes = await fetch(`${endpoint}/health`)
-  if (!healthRes.ok) {
-    throw new Error(`Live server /health check failed: ${healthRes.status}`)
-  }
-  const healthJson = await healthRes.json()
-  if (releaseEdition === 'commercial' && !(healthJson?.edition === 'commercial' && healthJson?.authEnabled === true)) {
-    throw new Error(
-      `Live server edition mismatch: expected commercial with authEnabled=true, got edition=${healthJson?.edition} authEnabled=${healthJson?.authEnabled}`
+    runOrThrow(
+      'node',
+      [
+        path.join(REPO_ROOT, 'scripts', 'release-update.mjs'),
+        'publish',
+        '--manifest',
+        manifestOutPath,
+        '--endpoint',
+        endpoint,
+        '--yes',
+      ],
+      { env: { EASYREMOTE_AUTH_TOKEN: adminToken } }
     )
+
+    const healthRes = await fetch(`${endpoint}/health`)
+    if (!healthRes.ok) {
+      throw new Error(`Live server /health check failed: ${healthRes.status}`)
+    }
+    healthJson = await healthRes.json()
+    if (releaseEdition === 'commercial' && !(healthJson?.edition === 'commercial' && healthJson?.authEnabled === true)) {
+      throw new Error(
+        `Live server edition mismatch: expected commercial with authEnabled=true, got edition=${healthJson?.edition} authEnabled=${healthJson?.authEnabled}`
+      )
+    }
+
+    const manifestRes = await fetch(`${endpoint}/api/v1/update/manifest`)
+    const manifestJson = await manifestRes.json()
+    const finalVer = verifyUpdateManifest(manifestJson.manifest, { publicKeyHex: embeddedPub })
+    if (!finalVer.ok || finalVer.payload.dmgSha256 !== localSha) {
+      throw new Error('Final live manifest verification failed')
+    }
   }
 
   const headRes = await fetch(downloadUrl, { method: 'HEAD' })
@@ -496,12 +566,6 @@ async function main() {
   if (rangeRes.status !== 206) {
     throw new Error(`Expected Range 206 on DMG download, got ${rangeRes.status}`)
   }
-  const manifestRes = await fetch(`${endpoint}/api/v1/update/manifest`)
-  const manifestJson = await manifestRes.json()
-  const finalVer = verifyUpdateManifest(manifestJson.manifest, { publicKeyHex: embeddedPub })
-  if (!finalVer.ok || finalVer.payload.dmgSha256 !== localSha) {
-    throw new Error('Final live manifest verification failed')
-  }
 
   console.log(
     JSON.stringify(
@@ -509,7 +573,7 @@ async function main() {
         ok: true,
         edition: releaseEdition,
         serverEdition: healthJson?.edition || null,
-        storage: useOss ? 'oss' : 'ecs',
+        storage: resolvedStorage,
         released: version,
         dmgUrl: downloadUrl,
         aliasUrl,

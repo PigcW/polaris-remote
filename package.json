@@ -29,7 +29,8 @@
     "release:update": "node scripts/release-update.mjs",
     "release:ship": "node scripts/ship-release.mjs",
     "repo:sync": "node scripts/sync-public-repo.mjs",
-    "mobile:sync": "node scripts/build-mobile.mjs"
+    "mobile:sync": "node scripts/build-mobile.mjs",
+    "site:deploy": "npx --yes wrangler pages deploy site --project-name polaris-remote --branch main"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.11.0",

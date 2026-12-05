@@ -16,6 +16,7 @@ import {
 } from 'lucide-react'
 import { useApp } from '../../context/AppContext'
 import { formatAccountDisplay } from '../../../shared/accountIdentity.mjs'
+import { DEFAULT_RELEASE_DOWNLOAD_URL } from '../../../shared/endpoints.mjs'
 import { Device } from '../../types/remote'
 import { EasyRemoteLogo } from '../common/BrandIcons'
 import { DeviceFanDeck } from './DeviceFanDeck'
@@ -373,8 +374,9 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
                     </p>
                   </div>
                   <a
-                    href="/downloads/Polaris-macOS-arm64.dmg"
-                    download="Polaris-macOS-arm64.dmg"
+                    href={DEFAULT_RELEASE_DOWNLOAD_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
                     className="mt-5 inline-flex h-9 items-center justify-center gap-1.5 rounded-xl border border-[var(--er-border-strong)] bg-[var(--er-subtle)] px-4 text-[12.5px] font-semibold text-[var(--er-text)] transition hover:bg-[var(--er-hover)]"
                   >
                     <Download className="h-3.5 w-3.5 text-[var(--er-accent)]" />
@@ -436,8 +438,9 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
                       内置原生 ScreenCaptureKit 硬件串流与 Rust PTY 终端，开机即挂载云端专线。
                     </p>
                     <a
-                      href="/downloads/Polaris-macOS-arm64.dmg"
-                      download="Polaris-macOS-arm64.dmg"
+                      href={DEFAULT_RELEASE_DOWNLOAD_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
                       className="mt-3.5 inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--er-cta-bg)] px-3.5 text-[12px] font-semibold text-[var(--er-cta-text)] transition hover:opacity-90"
                     >
                       <Download className="h-3.5 w-3.5" />

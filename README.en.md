@@ -35,6 +35,8 @@
 </p>
 
 <p>
+  <a href="https://polaris-remote.pages.dev"><strong>Official Website</strong></a> &nbsp;·&nbsp;
+  <a href="https://github.com/ehomekevin/polaris-remote/releases/latest/download/Polaris-macOS-arm64.dmg"><strong>Download macOS (.dmg)</strong></a> &nbsp;·&nbsp;
   <a href="#key-capabilities">Capabilities</a> &nbsp;·&nbsp;
   <a href="#why-polaris">Comparison</a> &nbsp;·&nbsp;
   <a href="#architecture">Architecture</a> &nbsp;·&nbsp;

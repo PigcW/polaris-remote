@@ -25,6 +25,7 @@ import { apiRequest, fetchHealth } from '../../services/apiClient'
 import { API_PATHS } from '../../../shared/protocol.mjs'
 import { formatAccountDisplay } from '../../../shared/accountIdentity.mjs'
 import { buildDirectConnectUri } from '../../../shared/directConnect.mjs'
+import { DEFAULT_RELEASE_DOWNLOAD_URL } from '../../../shared/endpoints.mjs'
 import {
   normalizeCustomRelayItem,
   parseCustomRelayImportJson,
@@ -1832,8 +1833,9 @@ export const SettingsModal: React.FC = () => {
                             最新签名发行版：v{webLatestManifest.latestVersion}
                           </span>
                           <a
-                            href={webLatestManifest.downloadUrl || '/downloads/Polaris-macOS-arm64.dmg'}
-                            download
+                            href={webLatestManifest.downloadUrl || DEFAULT_RELEASE_DOWNLOAD_URL}
+                            target="_blank"
+                            rel="noopener noreferrer"
                             className="inline-flex items-center gap-1 rounded-lg bg-[var(--er-cta-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--er-cta-text)]"
                           >
                             <Download className="h-3 w-3" />
@@ -1906,7 +1908,7 @@ export const SettingsModal: React.FC = () => {
                                 setWebLatestManifest({
                                   latestVersion: manifestPayload.latestVersion,
                                   releaseNotes: manifestPayload.releaseNotes || '',
-                                  downloadUrl: manifestPayload.downloadUrl || '/downloads/Polaris-macOS-arm64.dmg',
+                                  downloadUrl: manifestPayload.downloadUrl || DEFAULT_RELEASE_DOWNLOAD_URL,
                                 })
                               }
                               if (!res.ok) {
