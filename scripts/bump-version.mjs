@@ -112,6 +112,13 @@ function main() {
   )
 
   replaceInFile(
+    'runtime/subsystems/localLanHost.mjs',
+    (s) => s.replace(`version: '${current}'`, `version: '${next}'`),
+    dryRun,
+    changed
+  )
+
+  replaceInFile(
     'electron/updater.cjs',
     (s) => s.replace(`return '${current}'`, `return '${next}'`),
     dryRun,

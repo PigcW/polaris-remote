@@ -43,7 +43,7 @@ export function startDiscoveryBeacon({
         JSON.stringify({
           type: 'easyremote:beacon',
           service: 'easyremote-signaling',
-          version: '1.0.7',
+          version: '1.0.8',
           hostname: os.hostname(),
           port,
           lanIps: getLanIps(),

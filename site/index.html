@@ -1099,7 +1099,7 @@
       <div class="container">
         <div class="status-pill">
           <span class="pulse-dot" aria-hidden="true"></span>
-          <span id="hero-badge-text" data-i18n="hero_badge">开源免费 · v1.0.7 · 零服务器 P2P 直连</span>
+          <span id="hero-badge-text" data-i18n="hero_badge">开源免费 · v1.0.8 · 零服务器 P2P 直连</span>
         </div>
 
         <h1 data-i18n-html="hero_title">
@@ -1122,7 +1122,7 @@
         </div>
 
         <div class="telemetry-strip">
-          <span><strong class="mono" id="release-ver">v1.0.7</strong></span>
+          <span><strong class="mono" id="release-ver">v1.0.8</strong></span>
           <span class="telemetry-sep" aria-hidden="true"></span>
           <span>Apple Silicon · <span class="mono" id="release-size">77.5 MB</span></span>
           <span class="telemetry-sep" aria-hidden="true"></span>
@@ -1410,7 +1410,7 @@
           nav_compare: '架构对比',
           nav_quick: '快速开始',
           nav_dl: '下载 macOS',
-          hero_badge: '开源免费 · v1.0.7 · 零服务器 P2P 直连',
+          hero_badge: '开源免费 · v1.0.8 · 零服务器 P2P 直连',
           hero_title: '把 <span class="hero-accent">4K60 硬件串流</span>与开发者工作台<br />装进零服务器开源底座',
           hero_sub: 'VideoToolbox HEVC 硬编 + WebGL2 CAS 锐化 + Rust PTY 持久化终端 + Ed25519 本地根证书免密组网。源码完全开放，告别限速、广告与强制账号绑定。',
           hero_cta_dl: '下载 macOS (.dmg)',
@@ -1488,7 +1488,7 @@
           nav_compare: 'Compare',
           nav_quick: 'Quickstart',
           nav_dl: 'Download macOS',
-          hero_badge: 'Open Source · v1.0.7 · Zero-Server P2P Mesh',
+          hero_badge: 'Open Source · v1.0.8 · Zero-Server P2P Mesh',
           hero_title: '<span class="hero-accent">4K60 Hardware Streaming</span> &amp; Dev Cockpit<br />in an Open-Source Zero-Server Stack',
           hero_sub: 'VideoToolbox HEVC hardware encoding, WebGL2 CAS sharpening, persistent Rust PTY daemon, binary TCP port tunnels, and Ed25519 local Root CA mesh trust — with zero rate limits or mandatory cloud logins.',
           hero_cta_dl: 'Download macOS (.dmg)',
@@ -1698,7 +1698,7 @@
           }
           if (relRes.ok) {
             const rel = await relRes.json()
-            const tag = typeof rel.tag_name === 'string' ? rel.tag_name : 'v1.0.7'
+            const tag = typeof rel.tag_name === 'string' ? rel.tag_name : 'v1.0.8'
             document.getElementById('release-ver').textContent = tag
             const badge = document.getElementById('hero-badge-text')
             if (currentLang === 'zh') {

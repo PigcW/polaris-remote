@@ -682,7 +682,7 @@ export const SettingsModal: React.FC = () => {
                     <PolarisBrandLockup variant="hero" className="object-center" />
                     <h4 className="sr-only">北极星 · Polaris</h4>
                     <p className="font-metric mt-3 text-[12px] text-[var(--er-text-3)]">
-                      Version {updateState?.currentVersion || '1.0.7'} (Obsidian Titanium v2.0) · macOS Universal
+                      Version {updateState?.currentVersion || '1.0.8'} (Obsidian Titanium v2.0) · macOS Universal
                     </p>
                     <p className="mt-3 max-w-md text-[12px] leading-relaxed text-[var(--er-text-2)]">
                       面向专业开发者与协作团队的新一代极简远程桌面工作台，支持 4K 144Hz 硬件串流、四通道控制、Coturn TURN 60fps 加速中继、真彩 4:4:4、防窥遮罩与加密存储。
@@ -882,7 +882,7 @@ export const SettingsModal: React.FC = () => {
                     {serverHealthInfo && (
                       <div className="mt-3 w-full max-w-md space-y-1 rounded-2xl border border-[var(--er-accent)]/30 bg-[var(--er-accent-tint)] p-3.5 text-left text-[11px] text-[var(--er-accent)]">
                         <div className="font-semibold text-[var(--er-text)]">当前信令服务端在线校验</div>
-                        <div>客户端版本: {updateState?.currentVersion || '1.0.7'} · 服务端版本: {serverHealthInfo.version || '未知'}</div>
+                        <div>客户端版本: {updateState?.currentVersion || '1.0.8'} · 服务端版本: {serverHealthInfo.version || '未知'}</div>
                         <div>服务类型: {serverHealthInfo.edge || serverHealthInfo.service || 'easyremote-signaling'} · 延迟: {serverHealthInfo.rttMs} ms</div>
                         <div>当前节点在线设备: {serverHealthInfo.clients ?? 0} · TURN 中继: {serverHealthInfo.turnEnabled ? '已启用' : '未启用'}</div>
                       </div>
@@ -942,7 +942,7 @@ export const SettingsModal: React.FC = () => {
                               }
                               pushToast(
                                 'success',
-                                `已连通服务端 v${res.data?.version || '1.0.7'}（${rttMs}ms${manifestPayload?.latestVersion ? ` · 最新客户端 v${manifestPayload.latestVersion}` : ''}）`
+                                `已连通服务端 v${res.data?.version || '1.0.8'}（${rttMs}ms${manifestPayload?.latestVersion ? ` · 最新客户端 v${manifestPayload.latestVersion}` : ''}）`
                               )
                             }
                           } finally {
@@ -965,7 +965,7 @@ export const SettingsModal: React.FC = () => {
                           }
                           const summary = diagnostics
                             ? JSON.stringify(diagnostics, null, 2)
-                            : JSON.stringify({ version: '1.0.7', signalingUrl: settings.signalingUrl }, null, 2)
+                            : JSON.stringify({ version: '1.0.8', signalingUrl: settings.signalingUrl }, null, 2)
                           navigator.clipboard?.writeText(summary)
                           pushToast('success', '已复制实时诊断信息到剪贴板')
                         }}

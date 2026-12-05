@@ -483,7 +483,7 @@ export class LocalLanHost {
             JSON.stringify({
               type: 'easyremote:beacon',
               service: 'easyremote-signaling',
-              version: '1.0.7',
+              version: '1.0.8',
               hostname: os.hostname(),
               deviceName: this.deviceName,
               os: this.osName,
