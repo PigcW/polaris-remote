@@ -34,6 +34,8 @@ class HostAgent {
     this.localServers = new Map()
     this.remoteSockets = new Map()
     this.mediaStreams = new Map()
+    this.mediaStreamGen = new Map()
+    this.stoppingMediaPromises = new Map()
     this.secondScreenSockets = new Map()
     this.lastUntrustedNotifyTs = 0
     this.recordingStreams = new Map()
@@ -1096,7 +1098,7 @@ class HostAgent {
     })
   }
 
-  startNativeMediaStream({
+  async startNativeMediaStream({
     streamId = `media_${Date.now()}`,
     displayId = 0,
     width = 1920,
@@ -1121,7 +1123,21 @@ class HostAgent {
     if (!fs.existsSync(bin)) {
       return { ok: false, error: 'media_engine_binary_missing' }
     }
-    this.stopNativeMediaStream(streamId)
+
+    const gen = (this.mediaStreamGen.get(streamId) || 0) + 1
+    this.mediaStreamGen.set(streamId, gen)
+
+    const siblingStops = [this.stopNativeMediaStream(streamId, { bumpGen: false })]
+    if (streamId === 'main-remote') {
+      siblingStops.push(this.stopNativeMediaStream('main-audio'))
+    } else if (streamId === 'main-audio') {
+      siblingStops.push(this.stopNativeMediaStream('main-remote'))
+    }
+    await Promise.allSettled(siblingStops)
+
+    if (this.mediaStreamGen.get(streamId) !== gen) {
+      return { ok: false, error: 'superseded_before_spawn' }
+    }
 
     const args = [
       '--display-id', String(displayId || 0),
@@ -1454,29 +1470,87 @@ class HostAgent {
     })
   }
 
-  stopNativeMediaStream(streamId) {
-    const entry = this.mediaStreams.get(streamId)
-    if (entry) {
-      entry.stoppedByUser = true
-      if (entry.directWs) {
-        try { entry.directWs.close() } catch {}
-        entry.directWs = null
-      }
-      if (entry.directMediaWs) {
-        try { entry.directMediaWs.close() } catch {}
-        entry.directMediaWs = null
-      }
-      this.secondScreenSockets.delete(streamId)
-      try {
-        entry.proc.stdin.write(JSON.stringify({ cmd: 'stop' }) + '\n')
-      } catch {
-        // ignore broken pipe
-      }
-      setTimeout(() => {
-        if (!entry.proc.killed) entry.proc.kill()
-      }, 250)
-      this.mediaStreams.delete(streamId)
+  async stopNativeMediaStream(streamId, { waitMs = 450, bumpGen = true } = {}) {
+    if (!streamId) return { ok: true }
+    if (bumpGen) {
+      this.mediaStreamGen.set(streamId, (this.mediaStreamGen.get(streamId) || 0) + 1)
     }
+
+    const pendingStop = this.stoppingMediaPromises.get(streamId)
+    const entry = this.mediaStreams.get(streamId)
+    if (!entry) {
+      if (pendingStop) {
+        await pendingStop.catch(() => {})
+      }
+      return { ok: true }
+    }
+
+    entry.stoppedByUser = true
+    if (entry.directWs) {
+      try { entry.directWs.close() } catch {}
+      entry.directWs = null
+    }
+    if (entry.directMediaWs) {
+      try { entry.directMediaWs.close() } catch {}
+      entry.directMediaWs = null
+    }
+    this.secondScreenSockets.delete(streamId)
+    this.mediaStreams.delete(streamId)
+
+    try {
+      entry.proc.stdin.write(JSON.stringify({ cmd: 'stop' }) + '\n')
+    } catch {
+      // ignore broken pipe
+    }
+
+    const stopPromise = new Promise((resolve) => {
+      let settled = false
+      let termTimer = null
+      let killTimer = null
+      let capTimer = null
+
+      const finish = () => {
+        if (settled) return
+        settled = true
+        if (termTimer) clearTimeout(termTimer)
+        if (killTimer) clearTimeout(killTimer)
+        if (capTimer) clearTimeout(capTimer)
+        resolve()
+      }
+
+      if (entry.proc.exitCode !== null || entry.proc.signalCode !== null) {
+        finish()
+        return
+      }
+
+      entry.proc.once('exit', finish)
+      entry.proc.once('close', finish)
+
+      termTimer = setTimeout(() => {
+        try {
+          if (entry.proc.exitCode === null && !entry.proc.killed) {
+            entry.proc.kill('SIGTERM')
+          }
+        } catch {}
+      }, 150)
+
+      killTimer = setTimeout(() => {
+        try {
+          if (entry.proc.exitCode === null) {
+            entry.proc.kill('SIGKILL')
+          }
+        } catch {}
+      }, 350)
+
+      capTimer = setTimeout(finish, Math.max(200, Number(waitMs) || 450))
+    }).finally(() => {
+      if (this.stoppingMediaPromises.get(streamId) === stopPromise) {
+        this.stoppingMediaPromises.delete(streamId)
+      }
+    })
+
+    this.stoppingMediaPromises.set(streamId, stopPromise)
+    await stopPromise
     return { ok: true }
   }
 
@@ -1528,9 +1602,11 @@ class HostAgent {
   }
 
   async dispose() {
-    for (const id of Array.from(this.mediaStreams.keys())) {
-      this.stopNativeMediaStream(id)
-    }
+    const stopIds = new Set([
+      ...this.mediaStreams.keys(),
+      ...this.stoppingMediaPromises.keys(),
+    ])
+    await Promise.allSettled(Array.from(stopIds).map((id) => this.stopNativeMediaStream(id)))
     for (const entry of this.recordingStreams.values()) {
       try {
         entry.stream.end()

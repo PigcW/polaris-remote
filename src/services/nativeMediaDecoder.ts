@@ -282,10 +282,33 @@ function decodeImaNibble(nibble: number, state: { predictor: number; index: numb
   return pred / 32768
 }
 
+export function computeAdaptiveAudioSchedule({
+  nowSec,
+  nextTimeSec,
+  targetBufferSec = 0.04,
+  maxDriftSec = 0.22,
+}: {
+  nowSec: number
+  nextTimeSec: number
+  targetBufferSec?: number
+  maxDriftSec?: number
+}): { startAtSec: number; resynced: boolean } {
+  const safeTarget = Math.max(0.025, Math.min(0.15, Number(targetBufferSec) || 0.04))
+  const driftCap = Math.max(safeTarget * 2.5, Number(maxDriftSec) || 0.22)
+  if (!Number.isFinite(nextTimeSec) || nextTimeSec < nowSec - 0.005 || nextTimeSec > nowSec + driftCap) {
+    return { startAtSec: nowSec + safeTarget, resynced: true }
+  }
+  return { startAtSec: nextTimeSec, resynced: false }
+}
+
 export class NativeAudioPlayer {
   private ctx: AudioContext | null = null
   private gain: GainNode | null = null
+  private activeSources = new Set<AudioBufferSourceNode>()
   private nextTime = 0
+  private lastArrivalMs = 0
+  private jitterSec = 0.01
+  private targetBufferSec = 0.04
   private enabled = true
   private volume = 0.75
 
@@ -324,13 +347,38 @@ export class NativeAudioPlayer {
   }
 
   private scheduleBuffer(ctx: AudioContext, audioBuf: AudioBuffer) {
+    const nowMs = performance.now()
+    if (this.lastArrivalMs > 0) {
+      const intervalSec = (nowMs - this.lastArrivalMs) / 1000
+      const deltaJitter = Math.abs(intervalSec - audioBuf.duration)
+      if (deltaJitter < 0.25) {
+        this.jitterSec = this.jitterSec * 0.85 + deltaJitter * 0.15
+      }
+    }
+    this.lastArrivalMs = nowMs
+    this.targetBufferSec = Math.max(0.035, Math.min(0.12, 0.035 + this.jitterSec * 2.2))
+
     const src = ctx.createBufferSource()
     src.buffer = audioBuf
     src.connect(this.gain!)
-    const now = ctx.currentTime
-    if (this.nextTime < now || this.nextTime > now + 0.25) {
-      this.nextTime = now + 0.03
+    this.activeSources.add(src)
+    src.onended = () => {
+      this.activeSources.delete(src)
+      try {
+        src.disconnect()
+      } catch {
+        // ignore disconnect errors
+      }
     }
+
+    const now = ctx.currentTime
+    const sched = computeAdaptiveAudioSchedule({
+      nowSec: now,
+      nextTimeSec: this.nextTime,
+      targetBufferSec: this.targetBufferSec,
+      maxDriftSec: Math.max(0.22, this.targetBufferSec * 2.6),
+    })
+    this.nextTime = sched.startAtSec
     src.start(this.nextTime)
     this.nextTime += audioBuf.duration
   }
@@ -402,7 +450,29 @@ export class NativeAudioPlayer {
     this.feedImaAdpcmBytes(base64ToUint8(base64), sampleRate)
   }
 
+  reset() {
+    for (const src of Array.from(this.activeSources)) {
+      try {
+        src.onended = null
+        src.stop()
+      } catch {
+        // ignore already stopped sources
+      }
+      try {
+        src.disconnect()
+      } catch {
+        // ignore
+      }
+    }
+    this.activeSources.clear()
+    this.nextTime = 0
+    this.lastArrivalMs = 0
+    this.jitterSec = 0.01
+    this.targetBufferSec = 0.04
+  }
+
   dispose() {
+    this.reset()
     if (this.ctx) {
       this.ctx.close().catch(() => {})
       this.ctx = null

@@ -456,11 +456,71 @@ function registerIpcHandlers(deps) {
     }
   })
 
+  const fullscreenStates = new WeakMap()
+
+  const applySerializedFullscreen = (targetWin, desired) => {
+    if (!targetWin || targetWin.isDestroyed()) return false
+    let st = fullscreenStates.get(targetWin)
+    if (!st) {
+      st = {
+        transitioning: false,
+        pending: null,
+        timer: null,
+        listenersAttached: false,
+      }
+      fullscreenStates.set(targetWin, st)
+    }
+    const flushNext = () => {
+      if (st.timer) {
+        clearTimeout(st.timer)
+        st.timer = null
+      }
+      st.transitioning = false
+      if (targetWin.isDestroyed()) {
+        st.pending = null
+        return
+      }
+      if (st.pending !== null && st.pending !== targetWin.isFullScreen()) {
+        const nextDesired = st.pending
+        st.pending = null
+        applySerializedFullscreen(targetWin, nextDesired)
+      } else {
+        st.pending = null
+      }
+    }
+    if (!st.listenersAttached) {
+      st.listenersAttached = true
+      targetWin.on('enter-full-screen', flushNext)
+      targetWin.on('leave-full-screen', flushNext)
+      targetWin.once('closed', () => {
+        if (st.timer) clearTimeout(st.timer)
+        st.timer = null
+        st.pending = null
+        st.transitioning = false
+      })
+    }
+
+    if (st.transitioning) {
+      st.pending = Boolean(desired)
+      return targetWin.isFullScreen()
+    }
+    const nextBool = Boolean(desired)
+    if (targetWin.isFullScreen() === nextBool) {
+      return nextBool
+    }
+    if (process.platform === 'darwin') {
+      st.transitioning = true
+      st.timer = setTimeout(flushNext, 1000)
+    }
+    targetWin.setFullScreen(nextBool)
+    return targetWin.isFullScreen()
+  }
+
   ipcMain.handle(IPC_CHANNELS.SET_WINDOW_FULLSCREEN, async (ev, fullscreen) => {
     const targetWin = BrowserWindow.fromWebContents(ev.sender) || getMainWindow()
     if (!targetWin || targetWin.isDestroyed()) return { ok: false }
-    targetWin.setFullScreen(Boolean(fullscreen))
-    return { ok: true, fullscreen: targetWin.isFullScreen() }
+    const actual = applySerializedFullscreen(targetWin, Boolean(fullscreen))
+    return { ok: true, fullscreen: actual }
   })
 
   ipcMain.handle(IPC_CHANNELS.SET_WINDOW_ALWAYS_ON_TOP, async (ev, enabled) => {

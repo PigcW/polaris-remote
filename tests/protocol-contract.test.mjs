@@ -2243,6 +2243,108 @@ async function testZeroServerFoundation(tempHome) {
   console.log('[PASS] 12. Zero-server foundation (Ed25519 Workspace Root CA, Tailscale, endpoint gossip & blind WS)')
 }
 
+async function testSessionLifecycleHardening(tempHome) {
+  const { HostAgent } = require('../electron/hostAgent.cjs')
+
+  // 1. HostAgent generation guard prevents exit/re-enter ScreenCaptureKit process collisions
+  const fakeAppRoot = path.join(tempHome, 'fake-host-app')
+  const fakeBinDir = path.join(fakeAppRoot, 'native', 'bin')
+  fs.mkdirSync(fakeBinDir, { recursive: true })
+  const fakeEngineName = process.platform === 'win32' ? 'easyremote-media-engine.exe' : 'easyremote-media-engine'
+  const fakeEnginePath = path.join(fakeBinDir, fakeEngineName)
+  fs.writeFileSync(
+    fakeEnginePath,
+    '#!/bin/sh\nwhile IFS= read -r line; do case "$line" in *stop*) exit 0;; esac; done\n',
+    { mode: 0o755 }
+  )
+
+  const agent = new HostAgent({
+    appRoot: fakeAppRoot,
+    onTerminalOutput: () => {},
+    onPortData: () => {},
+    onPortClosed: () => {},
+    onMediaPacket: () => {},
+  })
+
+  try {
+    // Race start('main-remote') with immediate stop('main-remote'): start must be superseded cleanly
+    const [startRes, stopRes] = await Promise.all([
+      agent.startNativeMediaStream({ streamId: 'main-remote', captureAudio: true }),
+      agent.stopNativeMediaStream('main-remote'),
+    ])
+    assert.equal(stopRes.ok, true)
+    assert.equal(startRes.ok, false)
+    assert.equal(startRes.error, 'superseded_before_spawn')
+    assert.equal(agent.mediaStreams.size, 0)
+
+    // Sequential start -> rapid sibling switch ('main-audio' stops 'main-remote') -> clean dispose
+    const first = await agent.startNativeMediaStream({ streamId: 'main-remote', captureAudio: true })
+    assert.equal(first.ok, true)
+    assert.equal(agent.mediaStreams.has('main-remote'), true)
+
+    const audioOnly = await agent.startNativeMediaStream({ streamId: 'main-audio', audioOnly: true, captureAudio: true })
+    assert.equal(audioOnly.ok, true)
+    assert.equal(agent.mediaStreams.has('main-remote'), false, 'Sibling stream must be stopped before starting main-audio')
+    assert.equal(agent.mediaStreams.has('main-audio'), true)
+
+    await agent.dispose()
+    assert.equal(agent.mediaStreams.size, 0)
+  } finally {
+    await agent.dispose()
+  }
+
+  // 2. Adaptive audio jitter scheduler clamps underruns and severe burst drift
+  const ts = require('typescript')
+  const decoderTs = fs.readFileSync(path.join(ROOT, 'src', 'services', 'nativeMediaDecoder.ts'), 'utf8')
+  const transpiled = ts.transpileModule(decoderTs, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText
+  const cjsMod = { exports: {} }
+  const mockRequire = (id) => (id === './webglVideoRenderer' ? { WebGLVideoRenderer: class {} } : require(id))
+  const runner = new Function('exports', 'require', 'module', transpiled)
+  runner(cjsMod.exports, mockRequire, cjsMod)
+  const { computeAdaptiveAudioSchedule } = cjsMod.exports
+  assert.equal(typeof computeAdaptiveAudioSchedule, 'function')
+
+  const underrun = computeAdaptiveAudioSchedule({
+    nowSec: 10.0,
+    nextTimeSec: 9.95,
+    targetBufferSec: 0.05,
+    maxDriftSec: 0.22,
+  })
+  assert.equal(underrun.resynced, true)
+  assert.ok(Math.abs(underrun.startAtSec - 10.05) < 1e-6)
+
+  const steady = computeAdaptiveAudioSchedule({
+    nowSec: 10.0,
+    nextTimeSec: 10.06,
+    targetBufferSec: 0.05,
+    maxDriftSec: 0.22,
+  })
+  assert.equal(steady.resynced, false)
+  assert.equal(steady.startAtSec, 10.06)
+
+  const drift = computeAdaptiveAudioSchedule({
+    nowSec: 10.0,
+    nextTimeSec: 10.45,
+    targetBufferSec: 0.05,
+    maxDriftSec: 0.22,
+  })
+  assert.equal(drift.resynced, true)
+  assert.ok(Math.abs(drift.startAtSec - 10.05) < 1e-6)
+
+  // 3. Structural contracts for fullscreen serialization & lifecycle guards
+  const ipcRegSrc = fs.readFileSync(path.join(ROOT, 'electron', 'ipc', 'registerIpcHandlers.cjs'), 'utf8')
+  assert.ok(ipcRegSrc.includes('applySerializedFullscreen'))
+  const appCtxSrc = fs.readFileSync(path.join(ROOT, 'src', 'context', 'AppContext.tsx'), 'utf8')
+  assert.ok(appCtxSrc.includes('enterWatchdogTimer'))
+  assert.ok(appCtxSrc.includes('originalDisplayMode'))
+  const vpSrc = fs.readFileSync(path.join(ROOT, 'src', 'components', 'session', 'LiveVideoViewport.tsx'), 'utf8')
+  assert.ok(vpSrc.includes('setHasNativeFrame(false)'))
+
+  console.log('[PASS] 13. Session enter/exit hardening (HostAgent generation mutex, fullscreen queue & adaptive audio)')
+}
+
 async function main() {
   const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'er-contract-test-'))
   try {
@@ -2258,6 +2360,7 @@ async function main() {
     await testPhase2MultiSessionPwaAndTransfer()
     await testPhase3DaemonWindowsFecAndRelayScheduler(tempHome)
     await testZeroServerFoundation(tempHome)
+    await testSessionLifecycleHardening(tempHome)
     console.log('ALL CONTRACT & REGRESSION TESTS PASSED!')
   } finally {
     fs.rmSync(tempHome, { recursive: true, force: true })

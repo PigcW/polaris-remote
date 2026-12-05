@@ -97,6 +97,10 @@ interface ControllerSlotRuntime {
   virtualDisplayId: number | null
   receivedNativeRoute: MediaPacketPayload['route'] | null
   pendingSession: { sessionId: string; remoteClientId: string } | null
+  disposed: boolean
+  hasFirstFrame: boolean
+  enterWatchdogTimer: number | null
+  keyframeKickTimers: number[]
 }
 
 function shouldCaptureHostCursor(
@@ -727,16 +731,25 @@ export const AppProvider: React.FC<{
   const lastUntrustedNotifyRef = useRef<number>(0)
   const activeHostPeerIdRef = useRef<string | null>(null)
   const activeHostSessionIdRef = useRef<string | null>(null)
+  const hostSessionGenRef = useRef<number>(0)
   const hostSessionPolicyRef = useRef<{
     autoLockOnDisconnect: boolean
     privacyActive: boolean
     mutedByRemote: boolean
     virtualDisplayIds: number[]
+    originalDisplayMode?: {
+      displayIndex: number
+      width: number
+      height: number
+      refreshRate?: number
+      hiDPI?: boolean
+    } | null
   }>({
     autoLockOnDisconnect: false,
     privacyActive: false,
     mutedByRemote: false,
     virtualDisplayIds: [],
+    originalDisplayMode: null,
   })
   const sessionFsmRef = useRef(createRemoteSessionStateMachine())
   const authFsmHandlersRef = useRef<{
@@ -931,6 +944,7 @@ export const AppProvider: React.FC<{
       if (opts?.expectedSessionId && currentSid && opts.expectedSessionId !== currentSid) {
         return false
       }
+      hostSessionGenRef.current += 1
       if (cursorPollTimerRef.current !== null) {
         window.clearInterval(cursorPollTimerRef.current)
         cursorPollTimerRef.current = null
@@ -948,6 +962,10 @@ export const AppProvider: React.FC<{
           ?.stopNativeMediaStream?.(activeHostAudioStreamIdRef.current)
           .catch(() => {})
         activeHostAudioStreamIdRef.current = null
+      }
+      if (hostMicPlayerRef.current) {
+        hostMicPlayerRef.current.dispose()
+        hostMicPlayerRef.current = null
       }
       hostRtcRef.current?.setHostVideoPaused(false)
       hostRtcRef.current?.cleanup()
@@ -967,11 +985,20 @@ export const AppProvider: React.FC<{
         privacyActive: false,
         mutedByRemote: false,
         virtualDisplayIds: [],
+        originalDisplayMode: null,
       }
 
       window.easyRemoteNative?.setPrivacyScreen?.({ mode: 'off' }).catch(() => {})
       if (policy.mutedByRemote || reason !== 'local_disconnect') {
         window.easyRemoteNative?.setSystemMute?.(false).catch(() => {})
+      }
+      if (policy.originalDisplayMode) {
+        window.easyRemoteNative
+          ?.injectInput?.({
+            type: 'set_display_mode',
+            ...policy.originalDisplayMode,
+          })
+          .catch(() => {})
       }
       for (const vdId of policy.virtualDisplayIds) {
         if (vdId) {
@@ -1009,6 +1036,18 @@ export const AppProvider: React.FC<{
   }, [])
 
   const markFirstFrameRendered = useCallback(() => {
+    const activeSlot = sessionPoolRef.current.getActive()
+    if (activeSlot) {
+      activeSlot.runtime.hasFirstFrame = true
+      if (activeSlot.runtime.enterWatchdogTimer !== null) {
+        window.clearTimeout(activeSlot.runtime.enterWatchdogTimer)
+        activeSlot.runtime.enterWatchdogTimer = null
+      }
+      for (const t of activeSlot.runtime.keyframeKickTimers) {
+        window.clearTimeout(t)
+      }
+      activeSlot.runtime.keyframeKickTimers = []
+    }
     setConnectStage('connected')
   }, [])
 
@@ -1214,6 +1253,10 @@ export const AppProvider: React.FC<{
         virtualDisplayId: null,
         receivedNativeRoute: null,
         pendingSession: null,
+        disposed: false,
+        hasFirstFrame: false,
+        enterWatchdogTimer: null,
+        keyframeKickTimers: [],
       }
 
       const isSlotActive = () => sessionPoolRef.current.activeSessionId === sessionId
@@ -1354,6 +1397,16 @@ export const AppProvider: React.FC<{
       const pool = sessionPoolRef.current
       const { closed, nextActive } = pool.close(sessionId)
       if (!closed) return null
+      closed.runtime.disposed = true
+      closed.runtime.pendingSession = null
+      if (closed.runtime.enterWatchdogTimer !== null) {
+        window.clearTimeout(closed.runtime.enterWatchdogTimer)
+        closed.runtime.enterWatchdogTimer = null
+      }
+      for (const t of closed.runtime.keyframeKickTimers) {
+        window.clearTimeout(t)
+      }
+      closed.runtime.keyframeKickTimers = []
       if (closed.runtime.nativeMediaTransport) {
         closed.runtime.nativeMediaTransport.close()
         closed.runtime.nativeMediaTransport = null
@@ -2023,6 +2076,7 @@ export const AppProvider: React.FC<{
       if (!bridge) return
 
       // Start 48kHz CoreAudio system audio loopback stream automatically when TCC is granted
+      const gen = hostSessionGenRef.current
       if (activeHostNativeStreamIdRef.current) {
         void hostRtc.setHostVideoPaused(true)
       } else if (screenRecordingGrantedRef.current && !activeHostAudioStreamIdRef.current) {
@@ -2034,7 +2088,12 @@ export const AppProvider: React.FC<{
             captureAudio: true,
           })
           .then((r) => {
-            if (r?.ok) activeHostAudioStreamIdRef.current = 'main-audio'
+            if (!r?.ok) return
+            if (hostSessionGenRef.current !== gen || activeHostPeerIdRef.current !== peerClientId) {
+              void bridge.stopNativeMediaStream?.('main-audio').catch(() => {})
+              return
+            }
+            activeHostAudioStreamIdRef.current = 'main-audio'
           })
           .catch(() => {})
       }
@@ -2160,6 +2219,26 @@ export const AppProvider: React.FC<{
       }
       if (msg.type === 'stream:reconfigure') {
         if (msg.switchHostDisplay && msg.width && msg.height && window.easyRemoteNative) {
+          if (!hostSessionPolicyRef.current.originalDisplayMode) {
+            const curModes = await window.easyRemoteNative
+              .injectInput({
+                type: 'list_display_modes',
+                displayIndex: activeHostDisplayIndexRef.current,
+              })
+              .catch(() => null)
+            const activeMode = Array.isArray(curModes?.modes)
+              ? curModes.modes.find((m: any) => m?.active || m?.isCurrent || m?.current)
+              : null
+            if (activeMode?.width && activeMode?.height) {
+              hostSessionPolicyRef.current.originalDisplayMode = {
+                displayIndex: activeHostDisplayIndexRef.current,
+                width: Number(activeMode.width),
+                height: Number(activeMode.height),
+                ...(activeMode.refreshRate ? { refreshRate: Number(activeMode.refreshRate) } : {}),
+                ...(typeof activeMode.hiDPI === 'boolean' ? { hiDPI: activeMode.hiDPI } : {}),
+              }
+            }
+          }
           await window.easyRemoteNative.injectInput({
             type: 'set_display_mode',
             width: Number(msg.width),
@@ -3064,6 +3143,7 @@ export const AppProvider: React.FC<{
             transitionSessionFsm(REMOTE_SESSION_STATES.HANDSHAKING, { sessionId: msg.sessionId })
           }
           try {
+            if (slot.runtime.disposed || !sessionPoolRef.current.get(msg.sessionId)) return
             await slot.runtime.rtc.startAsController(msg.sessionId, msg.fromClientId, {
               highSpeedTransit: Boolean(slot.session.highSpeedTransit),
               localAbilityMap: localAbilityMapRef.current || undefined,
@@ -3072,7 +3152,9 @@ export const AppProvider: React.FC<{
             const curSet = settingsRef.current
             const slotAfter = sessionPoolRef.current.get(msg.sessionId)
             const sessNow = slotAfter?.session
-            if (!slotAfter || !sessNow || sessNow.sessionId !== msg.sessionId) return
+            if (!slotAfter || slotAfter.runtime.disposed || !sessNow || sessNow.sessionId !== msg.sessionId) {
+              return
+            }
 
             // Auto Virtual Display: prioritize mobile HiDPI virtual screen, else desktop autoVirtualDisplay
             let mobileVirtualSize: { width: number; height: number } | null = null
@@ -3105,6 +3187,13 @@ export const AppProvider: React.FC<{
                 )
                 .catch(() => null)
               if (vd?.ok && vd.displayId) {
+                const sCheck = sessionPoolRef.current.get(msg.sessionId)
+                if (!sCheck || sCheck.runtime.disposed) {
+                  void client
+                    .requestRpc(msg.fromClientId, 'system:remove_virtual_display', { displayId: vd.displayId })
+                    .catch(() => {})
+                  return
+                }
                 slotAfter.runtime.virtualDisplayId = vd.displayId
                 if (sessionPoolRef.current.activeSessionId === msg.sessionId) {
                   activeVirtualDisplayIdRef.current = vd.displayId
@@ -3136,7 +3225,13 @@ export const AppProvider: React.FC<{
                 .then((vd) => {
                   if (vd?.ok && vd.displayId) {
                     const s = sessionPoolRef.current.get(msg.sessionId)
-                    if (s) s.runtime.virtualDisplayId = vd.displayId
+                    if (!s || s.runtime.disposed) {
+                      void client
+                        .requestRpc(msg.fromClientId, 'system:remove_virtual_display', { displayId: vd.displayId })
+                        .catch(() => {})
+                      return
+                    }
+                    s.runtime.virtualDisplayId = vd.displayId
                     if (sessionPoolRef.current.activeSessionId === msg.sessionId) {
                       activeVirtualDisplayIdRef.current = vd.displayId
                     }
@@ -3178,6 +3273,8 @@ export const AppProvider: React.FC<{
               curSet.preferNativeEngine && sessNow.deviceOs === 'macos'
                 ? await detectPreferredNativeCodec()
                 : null
+            const slotBeforeMedia = sessionPoolRef.current.get(msg.sessionId)
+            if (!slotBeforeMedia || slotBeforeMedia.runtime.disposed) return
             if (supportedNativeCodec) {
               const codecChoice: 'h264' | 'hevc' =
                 sessNow.nativeCodec === 'hevc' && supportedNativeCodec === 'hevc'
@@ -3203,6 +3300,11 @@ export const AppProvider: React.FC<{
                   directMediaWsUrl: direct?.hostWsUrl,
                 })
                 .then((nm) => {
+                  const slotNow = sessionPoolRef.current.get(msg.sessionId)
+                  if (!slotNow || slotNow.runtime.disposed) {
+                    closeDirectMediaTransport(msg.sessionId)
+                    return
+                  }
                   if (nm?.ok) {
                     updateControllerSlotSession(msg.sessionId, {
                       nativeEngineEnabled: true,
@@ -3210,6 +3312,14 @@ export const AppProvider: React.FC<{
                       nativeDirectMedia: Boolean(direct?.hostWsUrl),
                       ...(direct?.hostWsUrl ? { transportPath: 'native-hw' } : {}),
                     })
+                    for (const delayMs of [450, 1600]) {
+                      const kickTimer = window.setTimeout(() => {
+                        const s = sessionPoolRef.current.get(msg.sessionId)
+                        if (!s || s.runtime.disposed || s.runtime.hasFirstFrame) return
+                        s.runtime.rtc.sendControl({ type: 'request_keyframe' })
+                      }, delayMs)
+                      slotNow.runtime.keyframeKickTimers.push(kickTimer)
+                    }
                   } else {
                     closeDirectMediaTransport(msg.sessionId)
                   }
@@ -3503,6 +3613,10 @@ export const AppProvider: React.FC<{
           } else if (activeHostPeerIdRef.current && activeHostPeerIdRef.current !== msg.fromClientId) {
             stopHostAuxLoops()
           }
+          if (!msg.iceRestart) {
+            hostSessionGenRef.current += 1
+          }
+          const offerGen = hostSessionGenRef.current
           if (msg.sessionId) {
             activeHostSessionIdRef.current = msg.sessionId
           }
@@ -3518,7 +3632,12 @@ export const AppProvider: React.FC<{
             forceTurnRelay: Boolean(msg.forceTurnRelay),
             iceRestart: Boolean(msg.iceRestart),
           })
-          if (isElectronRuntime && !msg.iceRestart) {
+          if (
+            isElectronRuntime &&
+            !msg.iceRestart &&
+            hostSessionGenRef.current === offerGen &&
+            activeHostPeerIdRef.current === msg.fromClientId
+          ) {
             startHostCursorAndAudio(msg.fromClientId)
           }
         } catch (err: any) {
@@ -4528,6 +4647,17 @@ export const AppProvider: React.FC<{
       }
       const runtime = createControllerSlotRuntime(sessionId, config)
       runtime.pendingSession = { sessionId, remoteClientId: device.clientId }
+      runtime.enterWatchdogTimer = window.setTimeout(() => {
+        if (runtime.disposed || !runtime.pendingSession || runtime.pendingSession.sessionId !== sessionId) {
+          return
+        }
+        teardownControllerSlot(sessionId, {
+          sendRemoteClose: true,
+          reason: 'connect_timeout',
+          toastMessage: '连接响应超时，请确认对端在线或重试',
+          toastType: 'warning',
+        })
+      }, 12000)
       const { evicted } = sessionPoolRef.current.open({
         sessionId,
         deviceId: device.id,
@@ -4535,6 +4665,16 @@ export const AppProvider: React.FC<{
         runtime,
       })
       for (const ev of evicted) {
+        ev.runtime.disposed = true
+        ev.runtime.pendingSession = null
+        if (ev.runtime.enterWatchdogTimer !== null) {
+          window.clearTimeout(ev.runtime.enterWatchdogTimer)
+          ev.runtime.enterWatchdogTimer = null
+        }
+        for (const t of ev.runtime.keyframeKickTimers) {
+          window.clearTimeout(t)
+        }
+        ev.runtime.keyframeKickTimers = []
         ev.runtime.nativeMediaTransport?.close()
         if (ev.session.remoteClientId) {
           signalingRef.current?.send({
@@ -4572,6 +4712,7 @@ export const AppProvider: React.FC<{
             // proceed cleanly without peerAuth
           }
         }
+        if (runtime.disposed || !sessionPoolRef.current.get(sessionId)) return
         signalingRef.current?.send({
           type: 'session:request',
           sessionId,
@@ -4602,6 +4743,8 @@ export const AppProvider: React.FC<{
       // Hydrate device_preferences from ~/.easyremote/device_preferences.json
       const prefKey = device.codeId.replace(/\s+/g, '')
       window.easyRemoteNative?.getDevicePrefs?.(prefKey).then((res) => {
+        const slotNow = sessionPoolRef.current.get(sessionId)
+        if (!slotNow || slotNow.runtime.disposed) return
         if (res?.ok && res.preferences) {
           updateControllerSlotSession(sessionId, res.preferences)
         }

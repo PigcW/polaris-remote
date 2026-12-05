@@ -294,6 +294,10 @@ export function createHostRpcHandler(deps: HostRpcDeps) {
           reply(true, { ok: true })
           break
         case 'system:start_native_media': {
+          if (fromClientId && deps.activeHostPeerIdRef.current !== fromClientId) {
+            reply(false, { ok: false, error: 'host_session_closed' })
+            break
+          }
           if (deps.activeHostAudioStreamIdRef.current) {
             await bridge.stopNativeMediaStream?.(deps.activeHostAudioStreamIdRef.current).catch(() => {})
             deps.activeHostAudioStreamIdRef.current = null
@@ -330,6 +334,11 @@ export function createHostRpcHandler(deps: HostRpcDeps) {
             audioOnly: false,
             directMediaWsUrl: typeof payload?.directMediaWsUrl === 'string' ? payload.directMediaWsUrl : undefined,
           })
+          if (res?.ok && fromClientId && deps.activeHostPeerIdRef.current !== fromClientId) {
+            await bridge.stopNativeMediaStream?.('main-remote').catch(() => {})
+            reply(false, { ok: false, error: 'host_session_closed' })
+            break
+          }
           if (res?.ok) {
             deps.activeHostNativeStreamIdRef.current = 'main-remote'
             deps.onNativeVideoActive?.(true)

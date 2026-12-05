@@ -355,6 +355,15 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
 
   // Native Hardware VideoDecoder + WebAudio PCM subscriber
   useEffect(() => {
+    setHasNativeFrame(false)
+    setNativeMetrics(null)
+    nativeCountersRef.current = {
+      frames: 0,
+      bytes: 0,
+      lastTs: Date.now(),
+      res: '',
+      hasInitialMetric: false,
+    }
     const decoder = new NativeMediaDecoder((w, h, approxBytes, meta) => {
       setHasNativeFrame(true)
       const c = nativeCountersRef.current
@@ -413,6 +422,10 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
       unsub()
       decoder.dispose()
       audio.dispose()
+      if (document.pointerLockElement === containerRef.current) {
+        document.exitPointerLock?.()
+      }
+      window.easyRemoteNative?.setSystemHotkeyCapture?.(false).catch(() => {})
     }
   }, [session.sessionId, subscribeNativeMediaPackets])
 
