@@ -332,8 +332,19 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
 
   const hotkeyPassthrough = settings.systemShortcutPriority === 'remote'
   useEffect(() => {
-    window.easyRemoteNative?.setSystemHotkeyCapture?.(hotkeyPassthrough).catch(() => {})
+    const syncHotkeyCapture = () => {
+      const focused = typeof document === 'undefined' ? true : document.hasFocus()
+      window.easyRemoteNative?.setSystemHotkeyCapture?.(hotkeyPassthrough && focused).catch(() => {})
+    }
+    const handleBlur = () => {
+      window.easyRemoteNative?.setSystemHotkeyCapture?.(false).catch(() => {})
+    }
+    syncHotkeyCapture()
+    window.addEventListener('focus', syncHotkeyCapture)
+    window.addEventListener('blur', handleBlur)
     return () => {
+      window.removeEventListener('focus', syncHotkeyCapture)
+      window.removeEventListener('blur', handleBlur)
       window.easyRemoteNative?.setSystemHotkeyCapture?.(false).catch(() => {})
     }
   }, [hotkeyPassthrough])

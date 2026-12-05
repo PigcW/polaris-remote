@@ -86,6 +86,7 @@ function computeLowPowerState() {
   const lowPower = (!hasActiveSession && hiddenOrMin) || (!hasActiveSession && systemAsleep)
   return {
     lowPower,
+    hasActiveSession,
     unattendedContinuity: Boolean(mainState.powerState.screenLocked && hasActiveSession),
     hidden: Boolean(mainState.powerState.hidden || !mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()),
     minimized: Boolean(mainState.powerState.minimized),
@@ -99,7 +100,7 @@ function syncPowerMode(forceBroadcast = false) {
   syncPowerSaveBlocker()
   if (mainWindow && !mainWindow.isDestroyed()) {
     try {
-      mainWindow.webContents.setBackgroundThrottling(Boolean(next.lowPower))
+      mainWindow.webContents.setBackgroundThrottling(!next.hasActiveSession)
     } catch {
       // ignore if webContents unavailable
     }

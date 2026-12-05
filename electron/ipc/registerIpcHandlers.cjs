@@ -885,6 +885,8 @@ function registerIpcHandlers(deps) {
     return { ok: true, path: targetPath }
   })
 
+  let cachedInputMonitoringGranted = false
+
   const collectPrivacyStatus = async () => {
     const appMatch = String(process.execPath || '').match(/^(.*?\.app)(?:\/|$)/)
     const appPath = (appMatch && appMatch[1]) || process.execPath || app.getAppPath()
@@ -902,17 +904,22 @@ function registerIpcHandlers(deps) {
       }
     }
     const screenRecording = systemPreferences.getMediaAccessStatus('screen') || 'unknown'
-    let accessibility = systemPreferences.isTrustedAccessibilityClient(false) ? 'granted' : 'denied'
-    let inputMonitoring = 'unknown'
-    try {
-      const info = await getHostAgent().getSystemInfo(screen.getAllDisplays())
-      if (info?.accessibilityTrusted) accessibility = 'granted'
-      const imRes = await getHostAgent().sendHelperCommand({ type: 'check_input_monitoring' })
-      if (imRes?.ok) {
-        inputMonitoring = imRes.granted ? 'granted' : 'denied'
+    const accessibility = systemPreferences.isTrustedAccessibilityClient(false) ? 'granted' : 'denied'
+    let inputMonitoring = cachedInputMonitoringGranted ? 'granted' : 'unknown'
+    if (!cachedInputMonitoringGranted) {
+      try {
+        const imRes = await getHostAgent().sendHelperCommand({ type: 'check_input_monitoring' })
+        if (imRes?.ok) {
+          if (imRes.granted) {
+            cachedInputMonitoringGranted = true
+            inputMonitoring = 'granted'
+          } else {
+            inputMonitoring = 'denied'
+          }
+        }
+      } catch {
+        // keep Electron TCC status fallback
       }
-    } catch {
-      // keep Electron TCC status fallback
     }
     if (inputMonitoring === 'unknown' && accessibility === 'granted') {
       inputMonitoring = 'granted'

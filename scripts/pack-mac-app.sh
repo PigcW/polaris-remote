@@ -202,6 +202,11 @@ PLIST="$APP_BUNDLE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIconFile electron.icns" "$PLIST" || true
 /usr/libexec/PlistBuddy -c "Add :NSScreenCaptureUsageDescription string '北极星 Polaris 需要屏幕录制权限以推送远程桌面和无线副屏画面。'" "$PLIST" 2>/dev/null || true
 /usr/libexec/PlistBuddy -c "Add :NSAudioCaptureUsageDescription string '北极星 Polaris 需要采集系统音频以回传被控端声音。'" "$PLIST" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Delete :NSBluetoothAlwaysUsageDescription" "$PLIST" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Delete :NSBluetoothPeripheralUsageDescription" "$PLIST" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Delete :NSCameraUsageDescription" "$PLIST" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Add :NSSupportsAutomaticGraphicsSwitching bool true" "$PLIST" 2>/dev/null || \
+  /usr/libexec/PlistBuddy -c "Set :NSSupportsAutomaticGraphicsSwitching true" "$PLIST" 2>/dev/null || true
 
 echo "4) Ad-hoc 代码签名..."
 codesign --force --deep --sign - "$APP_BUNDLE"

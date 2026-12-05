@@ -2395,7 +2395,32 @@ function testUniversalControlCoexistenceAndIdleHygiene() {
   assert.equal(listViewSrc.includes('pullVisibleSnapshots'), false)
   assert.equal(/refreshDeviceSnapshot/.test(listViewSrc), false)
 
-  console.log('[PASS] 14. macOS Universal Control coexistence & idle hygiene (power policy, awdl/STUN/snapshot & CMTimeMake)')
+  // 4. UURemote alignment: zero-churn privacy check, windowed default, blur hotkey release, idle throttling & clean Info.plist
+  const ipcSrc = fs.readFileSync(path.join(ROOT, 'electron', 'ipc', 'registerIpcHandlers.cjs'), 'utf8')
+  const collectStart = ipcSrc.indexOf('const collectPrivacyStatus = async () => {')
+  const collectEnd = ipcSrc.indexOf('ipcMain.handle(IPC_CHANNELS.CHECK_PRIVACY_PERMISSIONS')
+  assert.ok(collectStart > 0 && collectEnd > collectStart)
+  const collectSlice = ipcSrc.slice(collectStart, collectEnd)
+  assert.equal(collectSlice.includes('getSystemInfo('), false, 'collectPrivacyStatus must not invoke getSystemInfo()')
+  assert.ok(ipcSrc.includes('cachedInputMonitoringGranted'))
+
+  const appCtxSrc = fs.readFileSync(path.join(ROOT, 'src', 'context', 'AppContext.tsx'), 'utf8')
+  assert.equal(/\bfullscreen:\s*true\b/.test(appCtxSrc), false, 'Remote sessions should default to windowed mode like UURemote')
+  assert.ok(appCtxSrc.includes('accessibilityTrustedRef'))
+
+  const barSrc = fs.readFileSync(path.join(ROOT, 'src', 'components', 'session', 'FloatingControlBar.tsx'), 'utf8')
+  assert.ok(barSrc.includes("window.addEventListener('blur'"))
+  assert.ok(barSrc.includes('setSystemHotkeyCapture?.(false)'))
+
+  const mainSrc = fs.readFileSync(path.join(ROOT, 'electron', 'main.cjs'), 'utf8')
+  assert.ok(mainSrc.includes('setBackgroundThrottling(!next.hasActiveSession)'))
+
+  const packSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'pack-mac-app.sh'), 'utf8')
+  assert.ok(packSrc.includes('Delete :NSBluetoothAlwaysUsageDescription'))
+  assert.ok(packSrc.includes('Delete :NSBluetoothPeripheralUsageDescription'))
+  assert.ok(packSrc.includes('NSSupportsAutomaticGraphicsSwitching'))
+
+  console.log('[PASS] 14. macOS Universal Control coexistence & idle hygiene (power policy, awdl/STUN/snapshot, CMTimeMake & UU parity)')
 }
 
 async function main() {

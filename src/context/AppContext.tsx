@@ -646,12 +646,15 @@ export const AppProvider: React.FC<{
   const [knownPeerEndpoints, setKnownPeerEndpoints] = useState<KnownPeerEndpointRecord[]>([])
   const recordedEndpointHashRef = useRef<Map<string, string>>(new Map())
   const [accessibilityTrusted, setAccessibilityTrusted] = useState<boolean | null>(null)
+  const accessibilityTrustedRef = useRef<boolean>(false)
   const [screenRecordingGranted, setScreenRecordingGranted] = useState<boolean | null>(null)
   const screenRecordingGrantedRef = useRef<boolean>(false)
+  const lastPrivacyPollAtRef = useRef<number>(0)
 
   const refreshPrivacyPermissions = useCallback(async (): Promise<PrivacyPermissionsReport | null> => {
     if (!isElectronRuntime || !window.easyRemoteNative?.checkPrivacyPermissions) return null
     try {
+      lastPrivacyPollAtRef.current = Date.now()
       const res = await window.easyRemoteNative.checkPrivacyPermissions()
       if (res?.ok && res.permissions) {
         const sr = res.permissions.screenRecording === 'granted'
@@ -659,6 +662,7 @@ export const AppProvider: React.FC<{
         setScreenRecordingGranted(sr)
         screenRecordingGrantedRef.current = sr
         setAccessibilityTrusted(ax)
+        accessibilityTrustedRef.current = ax
       }
       return res || null
     } catch {
@@ -670,6 +674,9 @@ export const AppProvider: React.FC<{
     if (!isElectronRuntime) return
     const onFocusOrVisible = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      if (screenRecordingGrantedRef.current && accessibilityTrustedRef.current) return
+      const now = Date.now()
+      if (now - lastPrivacyPollAtRef.current < 10_000) return
       void refreshPrivacyPermissions()
     }
     window.addEventListener('focus', onFocusOrVisible)
@@ -1688,6 +1695,7 @@ export const AppProvider: React.FC<{
 
     bridge.getSystemInfo().then((info) => {
       setAccessibilityTrusted(info.accessibilityTrusted)
+      accessibilityTrustedRef.current = Boolean(info.accessibilityTrusted)
       const granted = info.screenRecordingStatus === 'granted'
       setScreenRecordingGranted(granted)
       screenRecordingGrantedRef.current = granted
@@ -4617,7 +4625,7 @@ export const AppProvider: React.FC<{
         isPartnerAssist: options?.isPartnerAssist,
         mode,
         minimized: false,
-        fullscreen: true,
+        fullscreen: false,
         toolbarExpanded: !detectMobileController(),
         quality: 'hd',
         fps: 60,
@@ -4832,7 +4840,7 @@ export const AppProvider: React.FC<{
         isPartnerAssist: !isSameAccount,
         mode: 'control',
         minimized: false,
-        fullscreen: true,
+        fullscreen: false,
         toolbarExpanded: !detectMobileController(),
         quality: 'hd',
         fps: 60,
