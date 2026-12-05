@@ -918,7 +918,7 @@
 }
 .er-sky-triggers {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 6px;
   margin-top: 9px;
   padding-top: 9px;

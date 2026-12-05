@@ -5,6 +5,7 @@ import { AppSettings, Device, PortMappingRule } from '../types/remote'
 export interface HostRpcDeps {
   termOwnerMapRef: React.MutableRefObject<Map<string, string>>
   chromeOwnerClientIdRef: React.MutableRefObject<string | null>
+  pluginSessionOwnerMapRef: React.MutableRefObject<Map<string, string>>
   portOwnerMapRef: React.MutableRefObject<Map<string, string>>
   settingsRef: React.MutableRefObject<AppSettings>
   activeHostDisplayIndexRef: React.MutableRefObject<number>
@@ -183,6 +184,90 @@ export function createHostRpcHandler(deps: HostRpcDeps) {
               ts: typeof payload?.ts === 'number' ? payload.ts : undefined,
             })) || { ok: false }
           )
+          break
+        case RPC_ACTIONS.PLUGIN_LIST:
+          reply(true, (await bridge.pluginList?.()) || { ok: false, plugins: [] })
+          break
+        case RPC_ACTIONS.PLUGIN_SET_ENABLED:
+          reply(
+            true,
+            (await bridge.pluginSetEnabled?.(
+              payload?.pluginId,
+              Boolean(payload?.enabled),
+              payload?.approvedPermissions
+            )) || { ok: false }
+          )
+          break
+        case RPC_ACTIONS.PLUGIN_SAVE_CONFIG:
+          reply(
+            true,
+            (await bridge.pluginSaveConfig?.(payload?.pluginId, payload?.configPatch || {})) || { ok: false }
+          )
+          break
+        case RPC_ACTIONS.PLUGIN_HEALTH:
+          reply(true, (await bridge.pluginHealth?.(payload?.pluginId)) || { ok: false })
+          break
+        case RPC_ACTIONS.PLUGIN_DISCOVER:
+          reply(true, (await bridge.pluginDiscover?.(payload?.pluginId)) || { ok: false, targets: [] })
+          break
+        case RPC_ACTIONS.PLUGIN_LAUNCH:
+          reply(true, (await bridge.pluginLaunch?.(payload?.pluginId, payload || {})) || { ok: false })
+          break
+        case RPC_ACTIONS.PLUGIN_SESSION_START: {
+          const sessionId =
+            String(payload?.sessionId || '') ||
+            `ps_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+          deps.pluginSessionOwnerMapRef.current.set(sessionId, fromClientId)
+          const startRes = await bridge.pluginSessionStart?.(payload?.pluginId, {
+            ...(payload || {}),
+            sessionId,
+          })
+          if (!startRes?.ok) {
+            deps.pluginSessionOwnerMapRef.current.delete(sessionId)
+          }
+          reply(true, startRes || { ok: false, error: 'plugin_session_unavailable' })
+          break
+        }
+        case RPC_ACTIONS.PLUGIN_SESSION_INPUT:
+          reply(
+            true,
+            (await bridge.pluginSessionInput?.(payload?.sessionId, payload?.event || {})) || { ok: false }
+          )
+          break
+        case RPC_ACTIONS.PLUGIN_SESSION_ACTION:
+          reply(
+            true,
+            (await bridge.pluginSessionAction?.(
+              payload?.sessionId,
+              payload?.actionId,
+              payload || {}
+            )) || { ok: false }
+          )
+          break
+        case RPC_ACTIONS.PLUGIN_SESSION_RESIZE:
+          reply(
+            true,
+            (await bridge.pluginSessionResize?.(
+              payload?.sessionId,
+              Number(payload?.width || 1280),
+              Number(payload?.height || 800)
+            )) || { ok: false }
+          )
+          break
+        case RPC_ACTIONS.PLUGIN_SESSION_ACK:
+          reply(
+            true,
+            (await bridge.pluginSessionAck?.(
+              payload?.sessionId,
+              Number(payload?.frameSeq || 0)
+            )) || { ok: false }
+          )
+          break
+        case RPC_ACTIONS.PLUGIN_SESSION_STOP:
+          if (payload?.sessionId) {
+            deps.pluginSessionOwnerMapRef.current.delete(String(payload.sessionId))
+          }
+          reply(true, (await bridge.pluginSessionStop?.(payload?.sessionId)) || { ok: true })
           break
         case RPC_ACTIONS.PORT_SCAN:
           reply(

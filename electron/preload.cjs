@@ -175,4 +175,32 @@ contextBridge.exposeInMainWorld('easyRemoteNative', {
   onUpdateStateChanged: (cb) => subscribe('native:updateStateChanged', cb),
   onAppPowerState: (cb) => subscribe('native:appPowerState', cb),
   updateTrayStatus: (status) => ipcRenderer.invoke('native:updateTrayStatus', status),
+  pluginList: () => ipcRenderer.invoke('native:pluginList'),
+  pluginCatalog: (opts) => ipcRenderer.invoke('native:pluginCatalog', opts),
+  pluginSetEnabled: (pluginId, enabled, approvedPermissions) =>
+    ipcRenderer.invoke('native:pluginSetEnabled', pluginId, enabled, approvedPermissions),
+  pluginSaveConfig: (pluginId, configPatch) =>
+    ipcRenderer.invoke('native:pluginSaveConfig', pluginId, configPatch),
+  pluginHealth: (pluginId) => ipcRenderer.invoke('native:pluginHealth', pluginId),
+  pluginDiscover: (pluginId) => ipcRenderer.invoke('native:pluginDiscover', pluginId),
+  pluginLaunch: (pluginId, params) => ipcRenderer.invoke('native:pluginLaunch', pluginId, params),
+  pluginInstall: (opts) => ipcRenderer.invoke('native:pluginInstall', opts),
+  pluginUninstall: (pluginId) => ipcRenderer.invoke('native:pluginUninstall', pluginId),
+  pluginScaffold: (spec) => ipcRenderer.invoke('native:pluginScaffold', spec),
+  pluginReload: (pluginId) => ipcRenderer.invoke('native:pluginReload', pluginId),
+  pluginLogs: (pluginId) => ipcRenderer.invoke('native:pluginLogs', pluginId),
+  pluginOpenDir: (pluginId) => ipcRenderer.invoke('native:pluginOpenDir', pluginId),
+  pluginSessionStart: (pluginId, params) => ipcRenderer.invoke('native:pluginSessionStart', pluginId, params),
+  pluginSessionInput: (sessionId, event) => ipcRenderer.invoke('native:pluginSessionInput', sessionId, event),
+  pluginSessionAction: (sessionId, actionId, params) =>
+    ipcRenderer.invoke('native:pluginSessionAction', sessionId, actionId, params),
+  pluginSessionResize: (sessionId, width, height) =>
+    ipcRenderer.invoke('native:pluginSessionResize', sessionId, width, height),
+  pluginSessionAck: (sessionId, frameSeq) => ipcRenderer.invoke('native:pluginSessionAck', sessionId, frameSeq),
+  pluginSessionStop: (sessionId) => ipcRenderer.invoke('native:pluginSessionStop', sessionId),
+  onPluginSessionFrame: (cb) => subscribe('native:pluginSessionFrame', cb),
+  onPluginSessionTerminal: (cb) => subscribe('native:pluginSessionTerminal', cb),
+  onPluginSessionState: (cb) => subscribe('native:pluginSessionState', cb),
+  onPluginSessionStopped: (cb) => subscribe('native:pluginSessionStopped', cb),
+  onPluginLog: (cb) => subscribe('native:pluginLog', cb),
 })

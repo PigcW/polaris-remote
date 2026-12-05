@@ -11,6 +11,7 @@ import {
   LiveStreamStats,
   NavTab,
   PasteFileTransferState,
+  PluginSessionView,
   PortMappingRule,
   RemoteCursorShape,
   RemoteSessionConfig,
@@ -293,6 +294,33 @@ interface AppContextValue {
     cb: (payload: { targetId: string; url: string; title: string; canGoBack: boolean; canGoForward: boolean; loadError?: string | null }) => void
   ) => () => void
   subscribeRemoteChromeStopped: (cb: (payload: { reason?: string; code?: number }) => void) => () => void
+  pluginTargetDeviceId: string | null
+  preferredPluginId: string | null
+  openPluginsForDevice: (deviceId: string, pluginId?: string) => void
+  activePluginSession: PluginSessionView | null
+  openPluginSession: (session: PluginSessionView) => void
+  closePluginSession: () => Promise<void>
+  subscribeRemotePluginFrame: (
+    cb: (payload: {
+      pluginId?: string
+      sessionId: string
+      targetId?: string
+      dataUrl: string
+      width: number
+      height: number
+      frameSeq?: number
+      ts?: number
+    }) => void
+  ) => () => void
+  subscribeRemotePluginTerminal: (
+    cb: (payload: { pluginId?: string; sessionId: string; data: string }) => void
+  ) => () => void
+  subscribeRemotePluginState: (
+    cb: (payload: { pluginId?: string; sessionId: string; [key: string]: any }) => void
+  ) => () => void
+  subscribeRemotePluginStopped: (
+    cb: (payload: { pluginId?: string; sessionId: string; reason?: string }) => void
+  ) => () => void
   cdpTunnels: Record<string, { ruleId: string; localPort: number; remotePort: number; targetClientId: string }>
   startCdpTunnel: (deviceId: string, localPort?: number, remotePort?: number) => Promise<{ ok: boolean; localPort?: number; error?: string }>
   stopCdpTunnel: (deviceId: string) => Promise<{ ok: boolean }>
@@ -704,6 +732,11 @@ export const AppProvider: React.FC<{
 
   const [terminalDeviceId, setTerminalDeviceId] = useState<string | null>(null)
   const [chromeDeviceId, setChromeDeviceId] = useState<string | null>(null)
+  const [pluginTargetDeviceId, setPluginTargetDeviceId] = useState<string | null>(null)
+  const [preferredPluginId, setPreferredPluginId] = useState<string | null>(null)
+  const [activePluginSession, setActivePluginSession] = useState<PluginSessionView | null>(null)
+  const activePluginSessionRef = useRef<PluginSessionView | null>(null)
+  activePluginSessionRef.current = activePluginSession
   const [cdpTunnels, setCdpTunnels] = useState<
     Record<string, { ruleId: string; localPort: number; remotePort: number; targetClientId: string }>
   >({})
@@ -811,6 +844,7 @@ export const AppProvider: React.FC<{
   const termOwnerMapRef = useRef<Map<string, string>>(new Map())
   const chromeOwnerClientIdRef = useRef<string | null>(null)
   const portOwnerMapRef = useRef<Map<string, string>>(new Map())
+  const pluginSessionOwnerMapRef = useRef<Map<string, string>>(new Map())
   const localTunnelRulesRef = useRef<
     Map<string, { targetClientId: string; remoteHost: string; remotePort: number; localPort: number }>
   >(new Map())
@@ -1563,6 +1597,29 @@ export const AppProvider: React.FC<{
   const remoteChromeStoppedListenersRef = useRef<Set<(payload: { reason?: string; code?: number }) => void>>(
     new Set()
   )
+  const remotePluginFrameListenersRef = useRef<
+    Set<
+      (payload: {
+        pluginId?: string
+        sessionId: string
+        targetId?: string
+        dataUrl: string
+        width: number
+        height: number
+        frameSeq?: number
+        ts?: number
+      }) => void
+    >
+  >(new Set())
+  const remotePluginTermListenersRef = useRef<
+    Set<(payload: { pluginId?: string; sessionId: string; data: string }) => void>
+  >(new Set())
+  const remotePluginStateListenersRef = useRef<
+    Set<(payload: { pluginId?: string; sessionId: string; [key: string]: any }) => void>
+  >(new Set())
+  const remotePluginStoppedListenersRef = useRef<
+    Set<(payload: { pluginId?: string; sessionId: string; reason?: string }) => void>
+  >(new Set())
 
   useEffect(() => {
     activeSessionRef.current = activeSession
@@ -2147,6 +2204,7 @@ export const AppProvider: React.FC<{
       termOwnerMapRef,
       chromeOwnerClientIdRef,
       portOwnerMapRef,
+      pluginSessionOwnerMapRef,
       settingsRef,
       activeHostDisplayIndexRef,
       activeHostAudioStreamIdRef,
@@ -2228,6 +2286,30 @@ export const AppProvider: React.FC<{
       if (msg.type === 'chrome:stopped') {
         for (const fn of remoteChromeStoppedListenersRef.current) {
           fn({ reason: msg.reason, code: msg.code })
+        }
+        return
+      }
+      if (msg.type === 'plugin:frame') {
+        for (const fn of remotePluginFrameListenersRef.current) {
+          fn(msg as any)
+        }
+        return
+      }
+      if (msg.type === 'plugin:terminal') {
+        for (const fn of remotePluginTermListenersRef.current) {
+          fn(msg as any)
+        }
+        return
+      }
+      if (msg.type === 'plugin:state') {
+        for (const fn of remotePluginStateListenersRef.current) {
+          fn(msg as any)
+        }
+        return
+      }
+      if (msg.type === 'plugin:stopped') {
+        for (const fn of remotePluginStoppedListenersRef.current) {
+          fn(msg as any)
         }
         return
       }
@@ -2735,6 +2817,59 @@ export const AppProvider: React.FC<{
           type: 'channel:event',
           toClientId: ownerClientId,
           payload: { type: 'chrome:stopped', ...info },
+        })
+      }
+    })
+
+    // Forward local plugin session frames, terminal output, state & stop notices to remote controller
+    const unsubPluginFrame = window.easyRemoteNative?.onPluginSessionFrame?.((frame) => {
+      const ownerClientId = pluginSessionOwnerMapRef.current.get(String(frame?.sessionId || ''))
+      if (!ownerClientId) return
+      const payload = { type: 'plugin:frame', ...frame }
+      const sentDirect =
+        ownerClientId === activeHostPeerIdRef.current &&
+        hostRtc.sendChannelDirect(STREAMER_CHANNELS.BINARY, payload)
+      if (!sentDirect) {
+        client.send({
+          type: 'channel:event',
+          toClientId: ownerClientId,
+          payload,
+        })
+      }
+    })
+    const unsubPluginTerm = window.easyRemoteNative?.onPluginSessionTerminal?.((termEv) => {
+      const ownerClientId = pluginSessionOwnerMapRef.current.get(String(termEv?.sessionId || ''))
+      if (!ownerClientId) return
+      const payload = { type: 'plugin:terminal', ...termEv }
+      const sentDirect =
+        ownerClientId === activeHostPeerIdRef.current &&
+        hostRtc.sendChannelDirect(STREAMER_CHANNELS.TEXT, payload)
+      if (!sentDirect) {
+        client.send({
+          type: 'channel:event',
+          toClientId: ownerClientId,
+          payload,
+        })
+      }
+    })
+    const unsubPluginState = window.easyRemoteNative?.onPluginSessionState?.((stateEv) => {
+      const ownerClientId = pluginSessionOwnerMapRef.current.get(String(stateEv?.sessionId || ''))
+      if (!ownerClientId) return
+      client.send({
+        type: 'channel:event',
+        toClientId: ownerClientId,
+        payload: { type: 'plugin:state', ...stateEv },
+      })
+    })
+    const unsubPluginStopped = window.easyRemoteNative?.onPluginSessionStopped?.((info) => {
+      const sid = String(info?.sessionId || '')
+      const ownerClientId = pluginSessionOwnerMapRef.current.get(sid)
+      if (sid) pluginSessionOwnerMapRef.current.delete(sid)
+      if (ownerClientId) {
+        client.send({
+          type: 'channel:event',
+          toClientId: ownerClientId,
+          payload: { type: 'plugin:stopped', ...info },
         })
       }
     })
@@ -3735,6 +3870,30 @@ export const AppProvider: React.FC<{
           }
           return
         }
+        if (msg.payload.type === 'plugin:frame') {
+          for (const fn of remotePluginFrameListenersRef.current) {
+            fn(msg.payload as any)
+          }
+          return
+        }
+        if (msg.payload.type === 'plugin:terminal') {
+          for (const fn of remotePluginTermListenersRef.current) {
+            fn(msg.payload as any)
+          }
+          return
+        }
+        if (msg.payload.type === 'plugin:state') {
+          for (const fn of remotePluginStateListenersRef.current) {
+            fn(msg.payload as any)
+          }
+          return
+        }
+        if (msg.payload.type === 'plugin:stopped') {
+          for (const fn of remotePluginStoppedListenersRef.current) {
+            fn(msg.payload as any)
+          }
+          return
+        }
         if (msg.payload.type === 'port:data') {
           const conn = localTunnelConnsRef.current.get(msg.payload.connId)
           if (conn && msg.payload.base64) {
@@ -3849,6 +4008,10 @@ export const AppProvider: React.FC<{
       unsubChromeFrame?.()
       unsubChromeState?.()
       unsubChromeStopped?.()
+      unsubPluginFrame?.()
+      unsubPluginTerm?.()
+      unsubPluginState?.()
+      unsubPluginStopped?.()
       unsubRemotePortData?.()
       unsubRemotePortClosed?.()
       unsubLocalPortConnect?.()
@@ -4372,6 +4535,57 @@ export const AppProvider: React.FC<{
     []
   )
 
+  const subscribeRemotePluginFrame = useCallback(
+    (
+      cb: (payload: {
+        pluginId?: string
+        sessionId: string
+        targetId?: string
+        dataUrl: string
+        width: number
+        height: number
+        frameSeq?: number
+        ts?: number
+      }) => void
+    ) => {
+      remotePluginFrameListenersRef.current.add(cb)
+      return () => {
+        remotePluginFrameListenersRef.current.delete(cb)
+      }
+    },
+    []
+  )
+
+  const subscribeRemotePluginTerminal = useCallback(
+    (cb: (payload: { pluginId?: string; sessionId: string; data: string }) => void) => {
+      remotePluginTermListenersRef.current.add(cb)
+      return () => {
+        remotePluginTermListenersRef.current.delete(cb)
+      }
+    },
+    []
+  )
+
+  const subscribeRemotePluginState = useCallback(
+    (cb: (payload: { pluginId?: string; sessionId: string; [key: string]: any }) => void) => {
+      remotePluginStateListenersRef.current.add(cb)
+      return () => {
+        remotePluginStateListenersRef.current.delete(cb)
+      }
+    },
+    []
+  )
+
+  const subscribeRemotePluginStopped = useCallback(
+    (cb: (payload: { pluginId?: string; sessionId: string; reason?: string }) => void) => {
+      remotePluginStoppedListenersRef.current.add(cb)
+      return () => {
+        remotePluginStoppedListenersRef.current.delete(cb)
+      }
+    },
+    []
+  )
+
   const isSelfDeviceTarget = useCallback(
     (target: { isLocal?: boolean; clientId?: string; codeId?: string } | null | undefined) => {
       if (!target) return false
@@ -4413,6 +4627,46 @@ export const AppProvider: React.FC<{
     },
     []
   )
+
+  const openPluginsForDevice = useCallback((deviceId: string, pluginId?: string) => {
+    setPluginTargetDeviceId(deviceId)
+    setPreferredPluginId(pluginId || null)
+    setActiveTab('plugins')
+  }, [])
+
+  const openPluginSession = useCallback(
+    (session: PluginSessionView) => {
+      const prev = activePluginSessionRef.current
+      if (prev && prev.sessionId !== session.sessionId) {
+        if (prev.isLocal) {
+          window.easyRemoteNative?.pluginSessionStop?.(prev.sessionId).catch(() => {})
+        } else if (prev.clientId) {
+          requestRemoteRpc(prev.clientId, RPC_ACTIONS.PLUGIN_SESSION_STOP, {
+            sessionId: prev.sessionId,
+          }).catch(() => {})
+        }
+      }
+      setActivePluginSession(session)
+    },
+    [requestRemoteRpc]
+  )
+
+  const closePluginSession = useCallback(async () => {
+    const cur = activePluginSessionRef.current
+    setActivePluginSession(null)
+    if (!cur) return
+    try {
+      if (cur.isLocal) {
+        await window.easyRemoteNative?.pluginSessionStop?.(cur.sessionId)
+      } else if (cur.clientId) {
+        await requestRemoteRpc(cur.clientId, RPC_ACTIONS.PLUGIN_SESSION_STOP, {
+          sessionId: cur.sessionId,
+        })
+      }
+    } catch {
+      // ignore stop errors when closing modal
+    }
+  }, [requestRemoteRpc])
 
   const refreshDeviceSnapshot = useCallback(
     async (deviceId: string): Promise<string | null> => {
@@ -6515,6 +6769,16 @@ export const AppProvider: React.FC<{
         subscribeRemoteChromeFrame,
         subscribeRemoteChromeState,
         subscribeRemoteChromeStopped,
+        pluginTargetDeviceId,
+        preferredPluginId,
+        openPluginsForDevice,
+        activePluginSession,
+        openPluginSession,
+        closePluginSession,
+        subscribeRemotePluginFrame,
+        subscribeRemotePluginTerminal,
+        subscribeRemotePluginState,
+        subscribeRemotePluginStopped,
         cdpTunnels,
         startCdpTunnel,
         stopCdpTunnel,

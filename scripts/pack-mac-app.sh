@@ -99,7 +99,7 @@ ditto "$ELECTRON_APP" "$APP_BUNDLE"
 rm -rf "$APP_BUNDLE/Contents/Resources/default_app.asar"
 mkdir -p "$RESOURCES_APP"
 
-for item in package.json dist electron runtime server shared config; do
+for item in package.json dist electron runtime server shared config plugins; do
   if [ -e "$ROOT_DIR/$item" ]; then
     ditto "$ROOT_DIR/$item" "$RESOURCES_APP/$item"
   fi

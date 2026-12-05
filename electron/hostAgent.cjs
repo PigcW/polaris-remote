@@ -13,6 +13,11 @@ class HostAgent {
     onChromeFrame,
     onChromeState,
     onChromeStopped,
+    onPluginSessionFrame,
+    onPluginSessionTerminal,
+    onPluginSessionState,
+    onPluginSessionStopped,
+    onPluginLog,
     onPortData,
     onPortClosed,
     onMediaPacket,
@@ -23,6 +28,11 @@ class HostAgent {
     this.onChromeFrame = onChromeFrame || (() => {})
     this.onChromeState = onChromeState || (() => {})
     this.onChromeStopped = onChromeStopped || (() => {})
+    this.onPluginSessionFrame = onPluginSessionFrame || (() => {})
+    this.onPluginSessionTerminal = onPluginSessionTerminal || (() => {})
+    this.onPluginSessionState = onPluginSessionState || (() => {})
+    this.onPluginSessionStopped = onPluginSessionStopped || (() => {})
+    this.onPluginLog = onPluginLog || (() => {})
     this.onPortData = onPortData
     this.onPortClosed = onPortClosed
     this.onMediaPacket = onMediaPacket || (() => {})
@@ -86,6 +96,7 @@ class HostAgent {
           peerTrustMod,
           directConnectMod,
           tailscaleMod,
+          pluginMgrMod,
         ] = await Promise.all([
           this.ensureCoreSubsystems(),
           import('../runtime/subsystems/fileTransferEngine.mjs'),
@@ -100,6 +111,7 @@ class HostAgent {
           import('../shared/peerTrust.mjs'),
           import('../shared/directConnect.mjs'),
           import('../runtime/subsystems/tailscaleService.mjs'),
+          import('../runtime/subsystems/pluginManager.mjs'),
         ])
         return {
           ...core,
@@ -112,6 +124,14 @@ class HostAgent {
             onFrame: this.onChromeFrame,
             onState: this.onChromeState,
             onStopped: this.onChromeStopped,
+          }),
+          pluginManager: new pluginMgrMod.PluginManager({
+            appRoot: this.appRoot,
+            onSessionFrame: this.onPluginSessionFrame,
+            onSessionTerminal: this.onPluginSessionTerminal,
+            onSessionState: this.onPluginSessionState,
+            onSessionStopped: this.onPluginSessionStopped,
+            onPluginLog: this.onPluginLog,
           }),
           proxyManager: proxyMod,
           systemMetrics: metricsMod,
@@ -653,6 +673,105 @@ class HostAgent {
   async chromeAckFrame(targetId, ack) {
     const subs = await this.ensureSubsystems()
     return subs.chrome.ackFrame(targetId, ack)
+  }
+
+  async pluginList() {
+    const subs = await this.ensureSubsystems()
+    return subs.pluginManager.listPlugins()
+  }
+
+  async pluginCatalog(opts = {}) {
+    const subs = await this.ensureSubsystems()
+    return subs.pluginManager.getMarketplaceCatalog(opts)
+  }
+
+  async pluginSetEnabled(pluginId, enabled, approvedPermissions) {
+    const subs = await this.ensureSubsystems()
+    return subs.pluginManager.setPluginEnabled(pluginId, enabled, approvedPermissions)
+  }
+
+  async pluginSaveConfig(pluginId, configPatch) {
+    const subs = await this.ensureSubsystems()
+    return subs.pluginManager.savePluginConfig(pluginId, configPatch)
+  }
+
+  async pluginHealth(pluginId) {
+    const subs = await this.ensureSubsystems()
+    return subs.pluginManager.checkPluginHealth(pluginId)
+  }
+
+  async pluginDiscover(pluginId) {
+    const subs = await this.ensureSubsystems()
+    return subs.pluginManager.discoverTargets(pluginId)
+  }
+
+  async pluginLaunch(pluginId, params = {}) {
+    const subs = await this.ensureSubsystems()
+    return subs.pluginManager.launchTarget(pluginId, params)
+  }
+
+  async pluginInstall(opts = {}) {
+    const subs = await this.ensureSubsystems()
+    return subs.pluginManager.installPlugin(opts)
+  }
+
+  async pluginUninstall(pluginId) {
+    const subs = await this.ensureSubsystems()
+    return subs.pluginManager.uninstallPlugin(pluginId)
+  }
+
+  async pluginScaffold(spec = {}) {
+    const subs = await this.ensureSubsystems()
+    return subs.pluginManager.scaffoldPlugin(spec)
+  }
+
+  async pluginReload(pluginId) {
+    const subs = await this.ensureSubsystems()
+    return subs.pluginManager.reloadPlugin(pluginId)
+  }
+
+  async pluginLogs(pluginId) {
+    const subs = await this.ensureSubsystems()
+    return subs.pluginManager.getPluginLogs(pluginId)
+  }
+
+  async pluginGetDir(pluginId) {
+    const subs = await this.ensureSubsystems()
+    if (pluginId) {
+      const vm = subs.pluginManager.getPluginView(pluginId)
+      if (vm?.pluginDir) return vm.pluginDir
+    }
+    return subs.pluginManager.userPluginsDir
+  }
+
+  async pluginSessionStart(pluginId, params = {}) {
+    const subs = await this.ensureSubsystems()
+    return subs.pluginManager.startSession(pluginId, params)
+  }
+
+  async pluginSessionInput(sessionId, event = {}) {
+    const subs = await this.ensureSubsystems()
+    return subs.pluginManager.sendSessionInput(sessionId, event)
+  }
+
+  async pluginSessionAction(sessionId, actionId, params = {}) {
+    const subs = await this.ensureSubsystems()
+    return subs.pluginManager.runSessionAction(sessionId, actionId, params)
+  }
+
+  async pluginSessionResize(sessionId, width, height) {
+    const subs = await this.ensureSubsystems()
+    return subs.pluginManager.resizeSession(sessionId, width, height)
+  }
+
+  async pluginSessionAck(sessionId, frameSeq) {
+    const subs = await this.ensureSubsystems()
+    return subs.pluginManager.ackSessionFrame(sessionId, frameSeq)
+  }
+
+  async pluginSessionStop(sessionId) {
+    const subs = await this.ensureSubsystems()
+    return subs.pluginManager.stopSession(sessionId)
   }
 
   async scanListeningPorts(opts = {}) {
@@ -1619,6 +1738,7 @@ class HostAgent {
       const subs = await this.subsystemsPromise.catch(() => null)
       subs?.tmux?.dispose()
       subs?.chrome?.dispose()
+      subs?.pluginManager?.dispose()
     }
     for (const id of this.localServers.keys()) this.stopLocalPortListener(id)
     for (const sock of this.remoteSockets.values()) sock.destroy()

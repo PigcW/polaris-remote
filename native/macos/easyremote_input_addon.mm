@@ -1174,6 +1174,141 @@ static std::string runCommandJson(const std::string& inputStr) {
       }) UTF8String];
     }
 
+    if ([type isEqualToString:@"focus_window"]) {
+      int pid = [cmd[@"pid"] respondsToSelector:@selector(intValue)] ? [cmd[@"pid"] intValue] : 0;
+      NSString* appName = [cmd[@"appName"] isKindOfClass:[NSString class]] ? cmd[@"appName"] : @"";
+      NSRunningApplication* targetApp = nil;
+      if (pid > 0) {
+        targetApp = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+      }
+      if (!targetApp && appName.length > 0) {
+        for (NSRunningApplication* app in [[NSWorkspace sharedWorkspace] runningApplications]) {
+          if ([[app localizedName] isEqualToString:appName]) {
+            targetApp = app;
+            break;
+          }
+        }
+      }
+      BOOL focused = NO;
+      if (targetApp) {
+        focused = [targetApp activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+      }
+      return [toJsonString(@{
+        @"ok": @(focused),
+        @"focused": @(focused),
+        @"pid": @(targetApp ? targetApp.processIdentifier : pid),
+        @"trusted": @(trusted)
+      }) UTF8String];
+    }
+
+    if ([type isEqualToString:@"window_point_input"]) {
+      int pid = [cmd[@"pid"] respondsToSelector:@selector(intValue)] ? [cmd[@"pid"] intValue] : 0;
+      double winX = [cmd[@"winX"] respondsToSelector:@selector(doubleValue)] ? [cmd[@"winX"] doubleValue] : 0.0;
+      double winY = [cmd[@"winY"] respondsToSelector:@selector(doubleValue)] ? [cmd[@"winY"] doubleValue] : 0.0;
+      double winW = [cmd[@"winW"] respondsToSelector:@selector(doubleValue)] ? std::max(1.0, [cmd[@"winW"] doubleValue]) : 1280.0;
+      double winH = [cmd[@"winH"] respondsToSelector:@selector(doubleValue)] ? std::max(1.0, [cmd[@"winH"] doubleValue]) : 800.0;
+      double nx = [cmd[@"nx"] respondsToSelector:@selector(doubleValue)] ? std::min(1.0, std::max(0.0, [cmd[@"nx"] doubleValue])) : 0.5;
+      double ny = [cmd[@"ny"] respondsToSelector:@selector(doubleValue)] ? std::min(1.0, std::max(0.0, [cmd[@"ny"] doubleValue])) : 0.5;
+      NSString* kind = [cmd[@"kind"] isKindOfClass:[NSString class]] ? cmd[@"kind"] : @"mouse_move";
+      CGPoint pt = CGPointMake(winX + nx * winW, winY + ny * winH);
+
+      auto ensureFocus = [&]() {
+        if (pid > 0) {
+          NSRunningApplication* app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+          if (app && !app.isActive) {
+            [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+          }
+        }
+      };
+
+      if ([kind isEqualToString:@"mouse_move"]) {
+        NSString* dragging = [cmd[@"dragging"] isKindOfClass:[NSString class]] ? [cmd[@"dragging"] lowercaseString] : @"";
+        CGEventType evType = kCGEventMouseMoved;
+        CGMouseButton btn = kCGMouseButtonLeft;
+        if ([dragging isEqualToString:@"left"]) { evType = kCGEventLeftMouseDragged; btn = kCGMouseButtonLeft; }
+        else if ([dragging isEqualToString:@"right"]) { evType = kCGEventRightMouseDragged; btn = kCGMouseButtonRight; }
+        CGEventRef ev = CGEventCreateMouseEvent(nullptr, evType, pt, btn);
+        if (ev) {
+          CGEventPost(kCGHIDEventTap, ev);
+          CFRelease(ev);
+        }
+        return [toJsonString(@{ @"ok": @YES, @"trusted": @(trusted) }) UTF8String];
+      }
+
+      if ([kind isEqualToString:@"mouse_down"] || [kind isEqualToString:@"mouse_up"]) {
+        BOOL isDown = [kind isEqualToString:@"mouse_down"];
+        if (isDown) ensureFocus();
+        NSString* btnStr = [cmd[@"button"] isKindOfClass:[NSString class]] ? [cmd[@"button"] lowercaseString] : @"left";
+        CGMouseButton btn = [btnStr isEqualToString:@"right"] ? kCGMouseButtonRight : ([btnStr isEqualToString:@"middle"] ? kCGMouseButtonCenter : kCGMouseButtonLeft);
+        CGEventType evType = [btnStr isEqualToString:@"right"]
+          ? (isDown ? kCGEventRightMouseDown : kCGEventRightMouseUp)
+          : ([btnStr isEqualToString:@"middle"]
+              ? (isDown ? kCGEventOtherMouseDown : kCGEventOtherMouseUp)
+              : (isDown ? kCGEventLeftMouseDown : kCGEventLeftMouseUp));
+        if (isDown) {
+          CGEventRef moveEv = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+          if (moveEv) { CGEventPost(kCGHIDEventTap, moveEv); CFRelease(moveEv); }
+        }
+        CGEventRef ev = CGEventCreateMouseEvent(nullptr, evType, pt, btn);
+        if (ev) {
+          if ([btnStr isEqualToString:@"middle"]) CGEventSetIntegerValueField(ev, kCGMouseEventButtonNumber, 2);
+          CGEventPost(kCGHIDEventTap, ev);
+          CFRelease(ev);
+        }
+        return [toJsonString(@{ @"ok": @YES, @"trusted": @(trusted) }) UTF8String];
+      }
+
+      if ([kind isEqualToString:@"mouse_wheel"]) {
+        int32_t dy = [cmd[@"dy"] respondsToSelector:@selector(intValue)] ? [cmd[@"dy"] intValue] : 0;
+        int32_t dx = [cmd[@"dx"] respondsToSelector:@selector(intValue)] ? [cmd[@"dx"] intValue] : 0;
+        CGEventRef mv = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+        if (mv) { CGEventPost(kCGHIDEventTap, mv); CFRelease(mv); }
+        CGEventRef ev = CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitPixel, 2, dy, dx);
+        if (ev) {
+          CGEventSetLocation(ev, pt);
+          CGEventPost(kCGHIDEventTap, ev);
+          CFRelease(ev);
+        }
+        return [toJsonString(@{ @"ok": @YES, @"trusted": @(trusted) }) UTF8String];
+      }
+
+      if ([kind isEqualToString:@"key_event"]) {
+        ensureFocus();
+        NSString* codeStr = [cmd[@"code"] isKindOfClass:[NSString class]] ? cmd[@"code"] : @"";
+        int vk = keyCodeFromDOM(codeStr);
+        if (vk >= 0) {
+          NSString* action = [cmd[@"action"] isKindOfClass:[NSString class]] ? cmd[@"action"] : @"down";
+          bool down = ![action isEqualToString:@"up"];
+          NSArray* mods = [cmd[@"modifiers"] isKindOfClass:[NSArray class]] ? cmd[@"modifiers"] : @[];
+          postKey((CGKeyCode)vk, down, flagsFromArray(mods));
+          return [toJsonString(@{ @"ok": @YES, @"trusted": @(trusted) }) UTF8String];
+        }
+        return [toJsonString(@{ @"ok": @NO, @"error": @"unsupported_key_code", @"trusted": @(trusted) }) UTF8String];
+      }
+
+      if ([kind isEqualToString:@"text_input"]) {
+        ensureFocus();
+        NSString* text = [cmd[@"text"] isKindOfClass:[NSString class]] ? cmd[@"text"] : @"";
+        if (text.length > 0) {
+          std::vector<UniChar> chars(text.length);
+          [text getCharacters:chars.data() range:NSMakeRange(0, text.length)];
+          CGEventRef down = CGEventCreateKeyboardEvent(nullptr, 0, true);
+          CGEventRef up = CGEventCreateKeyboardEvent(nullptr, 0, false);
+          if (down && up) {
+            CGEventKeyboardSetUnicodeString(down, (UniCharCount)chars.size(), chars.data());
+            CGEventKeyboardSetUnicodeString(up, (UniCharCount)chars.size(), chars.data());
+            CGEventPost(kCGHIDEventTap, down);
+            CGEventPost(kCGHIDEventTap, up);
+          }
+          if (down) CFRelease(down);
+          if (up) CFRelease(up);
+        }
+        return [toJsonString(@{ @"ok": @YES, @"trusted": @(trusted) }) UTF8String];
+      }
+
+      return [toJsonString(@{ @"ok": @NO, @"error": @"unsupported_window_input_kind" }) UTF8String];
+    }
+
     return "{\"ok\":false,\"error\":\"unknown_command\"}";
   }
 }

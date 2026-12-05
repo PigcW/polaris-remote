@@ -25,6 +25,7 @@ import {
   Terminal as TerminalIcon,
   Trash2,
   X,
+  Blocks,
 } from 'lucide-react'
 import { useApp } from '../../context/AppContext'
 import { Device } from '../../types/remote'
@@ -82,6 +83,7 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
     openFileTransfer,
     openTerminal,
     openChrome,
+    openPluginsForDevice,
     openPortMapping,
     renameDevice,
     deleteDevice,
@@ -615,6 +617,15 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
             >
               <Globe className="h-3 w-3 shrink-0" />
               <span>Chrome</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleToolTrigger(() => openPluginsForDevice(device.id, 'polaris.app.remote'))}
+              className="er-sky-trig"
+              title="远控该设备上的 AI 软件 / 任意应用 / 插件目标"
+            >
+              <Blocks className="h-3 w-3 shrink-0" />
+              <span>应用/插件</span>
             </button>
             <button
               type="button"

@@ -694,6 +694,35 @@ export interface EasyRemoteNativeBridge {
     activeControlledCount?: number
     activeControllingCount?: number
   }) => Promise<{ ok: boolean }>
+  pluginList?: () => Promise<{ ok: boolean; userPluginsDir?: string; builtinPluginsDir?: string; plugins: any[] }>
+  pluginCatalog?: (opts?: { registryUrl?: string; offlineOnly?: boolean }) => Promise<{
+    ok: boolean
+    registryUrl?: string
+    remoteFetched?: boolean
+    plugins: any[]
+  }>
+  pluginSetEnabled?: (pluginId: string, enabled: boolean, approvedPermissions?: string[]) => Promise<{ ok: boolean; plugin?: any; error?: string }>
+  pluginSaveConfig?: (pluginId: string, configPatch: Record<string, any>) => Promise<{ ok: boolean; config?: Record<string, any>; plugin?: any; error?: string }>
+  pluginHealth?: (pluginId: string) => Promise<{ ok: boolean; status?: string; summary?: string; error?: string }>
+  pluginDiscover?: (pluginId: string) => Promise<{ ok: boolean; targets: any[]; screenCapturePreflight?: boolean; error?: string }>
+  pluginLaunch?: (pluginId: string, params?: Record<string, any>) => Promise<{ ok: boolean; target?: any; cdpReady?: boolean; message?: string; error?: string }>
+  pluginInstall?: (opts: { sourceType: 'local' | 'github' | 'scaffold'; source?: string; scaffoldSpec?: Record<string, any> }) => Promise<{ ok: boolean; plugin?: any; error?: string }>
+  pluginUninstall?: (pluginId: string) => Promise<{ ok: boolean; error?: string }>
+  pluginScaffold?: (spec: Record<string, any>) => Promise<{ ok: boolean; pluginDir?: string; plugin?: any; error?: string }>
+  pluginReload?: (pluginId: string) => Promise<{ ok: boolean; plugin?: any; error?: string }>
+  pluginLogs?: (pluginId: string) => Promise<{ ok: boolean; pluginId: string; logs: Array<{ ts: number; level: string; message: string }> }>
+  pluginOpenDir?: (pluginId?: string) => Promise<{ ok: boolean; path?: string }>
+  pluginSessionStart?: (pluginId: string, params: Record<string, any>) => Promise<{ ok: boolean; sessionId?: string; streamMode?: 'frames' | 'webview' | 'terminal'; url?: string; transport?: string; width?: number; height?: number; error?: string }>
+  pluginSessionInput?: (sessionId: string, event: Record<string, any>) => Promise<{ ok: boolean; error?: string }>
+  pluginSessionAction?: (sessionId: string, actionId: string, params?: Record<string, any>) => Promise<{ ok: boolean; error?: string }>
+  pluginSessionResize?: (sessionId: string, width: number, height: number) => Promise<{ ok: boolean }>
+  pluginSessionAck?: (sessionId: string, frameSeq: number) => Promise<{ ok: boolean }>
+  pluginSessionStop?: (sessionId: string) => Promise<{ ok: boolean }>
+  onPluginSessionFrame?: (cb: (payload: { pluginId?: string; sessionId: string; targetId?: string; dataUrl: string; width: number; height: number; frameSeq?: number; ts?: number }) => void) => () => void
+  onPluginSessionTerminal?: (cb: (payload: { pluginId?: string; sessionId: string; data: string }) => void) => () => void
+  onPluginSessionState?: (cb: (payload: Record<string, any>) => void) => () => void
+  onPluginSessionStopped?: (cb: (payload: { pluginId?: string; sessionId: string; reason?: string }) => void) => () => void
+  onPluginLog?: (cb: (payload: { pluginId: string; ts: number; level: string; message: string }) => void) => () => void
 }
 
 declare global {

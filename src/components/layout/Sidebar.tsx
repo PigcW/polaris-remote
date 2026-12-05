@@ -10,6 +10,7 @@ import {
   Settings,
   Users,
   X,
+  Blocks,
 } from 'lucide-react'
 import AccountCapsule from '@commercial/account-capsule'
 import { useApp } from '../../context/AppContext'
@@ -137,6 +138,12 @@ export const Sidebar: React.FC = () => {
                 id: 'assist',
                 label: '远程协助',
                 icon: <Users className="h-4 w-4" />,
+              },
+              {
+                id: 'plugins',
+                label: '插件中心',
+                sectionLabel: '扩展与万能远控',
+                icon: <Blocks className="h-4 w-4" />,
               },
             ]}
           />

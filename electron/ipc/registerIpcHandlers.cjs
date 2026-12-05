@@ -1279,6 +1279,67 @@ function registerIpcHandlers(deps) {
     updateTrayStatus?.(payload || {})
     return { ok: true }
   })
+
+  // ---------------------------------------------------------------------------
+  // 8. Universal Control Plugin Center (PUPP v1)
+  // ---------------------------------------------------------------------------
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_LIST, async () => getHostAgent().pluginList())
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_CATALOG, async (_ev, opts = {}) =>
+    getHostAgent().pluginCatalog(opts || {})
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_SET_ENABLED, async (_ev, pluginId, enabled, approvedPermissions) =>
+    getHostAgent().pluginSetEnabled(pluginId, enabled, approvedPermissions)
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_SAVE_CONFIG, async (_ev, pluginId, configPatch) =>
+    getHostAgent().pluginSaveConfig(pluginId, configPatch)
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_HEALTH, async (_ev, pluginId) =>
+    getHostAgent().pluginHealth(pluginId)
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_DISCOVER, async (_ev, pluginId) =>
+    getHostAgent().pluginDiscover(pluginId)
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_LAUNCH, async (_ev, pluginId, params) =>
+    getHostAgent().pluginLaunch(pluginId, params || {})
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_INSTALL, async (_ev, opts = {}) =>
+    getHostAgent().pluginInstall(opts || {})
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_UNINSTALL, async (_ev, pluginId) =>
+    getHostAgent().pluginUninstall(pluginId)
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_SCAFFOLD, async (_ev, spec = {}) =>
+    getHostAgent().pluginScaffold(spec || {})
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_RELOAD, async (_ev, pluginId) =>
+    getHostAgent().pluginReload(pluginId)
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_LOGS, async (_ev, pluginId) =>
+    getHostAgent().pluginLogs(pluginId)
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_OPEN_DIR, async (_ev, pluginId) => {
+    const dirPath = await getHostAgent().pluginGetDir(pluginId)
+    if (dirPath) await shell.openPath(dirPath)
+    return { ok: Boolean(dirPath), path: dirPath }
+  })
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_SESSION_START, async (_ev, pluginId, params) =>
+    getHostAgent().pluginSessionStart(pluginId, params || {})
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_SESSION_INPUT, async (_ev, sessionId, event) =>
+    getHostAgent().pluginSessionInput(sessionId, event || {})
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_SESSION_ACTION, async (_ev, sessionId, actionId, params) =>
+    getHostAgent().pluginSessionAction(sessionId, actionId, params || {})
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_SESSION_RESIZE, async (_ev, sessionId, width, height) =>
+    getHostAgent().pluginSessionResize(sessionId, width, height)
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_SESSION_ACK, async (_ev, sessionId, frameSeq) =>
+    getHostAgent().pluginSessionAck(sessionId, frameSeq)
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_SESSION_STOP, async (_ev, sessionId) =>
+    getHostAgent().pluginSessionStop(sessionId)
+  )
 }
 
 module.exports = { registerIpcHandlers }

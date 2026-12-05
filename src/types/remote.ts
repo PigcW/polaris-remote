@@ -2,7 +2,7 @@ export type DeviceOS = 'windows' | 'macos' | 'linux'
 export type DeviceStatus = 'online' | 'controlled' | 'sleeping' | 'offline'
 export type DeviceCategory = 'mine'
 
-export type NavTab = 'all' | 'mine' | 'secondScreen' | 'assist'
+export type NavTab = 'all' | 'mine' | 'secondScreen' | 'assist' | 'plugins'
 
 export interface BackboneNode {
   id: string
@@ -387,4 +387,46 @@ export interface ToastItem {
   id: string
   type: 'success' | 'info' | 'warning' | 'error'
   message: string
+}
+
+export interface PluginDiscoveredTarget {
+  id: string
+  name: string
+  kind?: string
+  status?: 'online' | 'offline' | 'installed'
+  transport?: string
+  description?: string
+  appName?: string
+  appPath?: string
+  windowId?: number
+  pid?: number
+  bounds?: { x: number; y: number; width: number; height: number }
+  isAiPriority?: boolean
+  wsUrl?: string
+  url?: string
+  sshTarget?: string
+  port?: number
+  host?: string
+  password?: string
+  width?: number
+  height?: number
+  [key: string]: any
+}
+
+export interface PluginSessionView {
+  sessionId: string
+  pluginId: string
+  pluginName: string
+  targetId: string
+  targetName: string
+  deviceId: string
+  deviceName: string
+  clientId?: string
+  isLocal: boolean
+  streamMode: 'frames' | 'webview' | 'terminal'
+  transport?: string
+  url?: string
+  width?: number
+  height?: number
+  quickActions?: Array<{ id: string; label: string; icon?: string; shortcut?: string; confirm?: boolean }>
 }

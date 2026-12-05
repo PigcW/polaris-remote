@@ -12,6 +12,8 @@ import { RemoteTerminalModal } from './components/tools/RemoteTerminalModal'
 import { TerminalRpcFn, TerminalWorkspace } from './components/tools/TerminalWorkspace'
 import { RemoteChromeModal } from './components/tools/RemoteChromeModal'
 import { ChromeRpcFn, ChromeWorkspace } from './components/tools/ChromeWorkspace'
+import { PluginCenterView } from './components/plugins/PluginCenterView'
+import { PluginSessionModal } from './components/plugins/PluginSessionModal'
 import { PortMappingModal } from './components/tools/PortMappingModal'
 import { SettingsModal } from './components/settings/SettingsModal'
 import { ToastContainer } from './components/common/BrandIcons'
@@ -278,6 +280,7 @@ const MainShell: React.FC = () => {
           )}
           {activeTab === 'secondScreen' && <SecondScreenView />}
           {activeTab === 'assist' && <RemoteAssistView />}
+          {activeTab === 'plugins' && <PluginCenterView />}
         </main>
       </div>
 
@@ -285,6 +288,7 @@ const MainShell: React.FC = () => {
       <FileTransferModal />
       <RemoteTerminalModal />
       <RemoteChromeModal />
+      <PluginSessionModal />
       <PortMappingModal />
       <SettingsModal />
       <CommandPalette />
@@ -745,6 +749,7 @@ const StandaloneDesktopShell: React.FC<{ targetName: string; pipMode?: boolean }
       <FileTransferModal />
       <RemoteTerminalModal />
       <RemoteChromeModal />
+      <PluginSessionModal />
       <PortMappingModal />
       <ClientSecurityLockOverlay />
       <PasteFileProcessToast />

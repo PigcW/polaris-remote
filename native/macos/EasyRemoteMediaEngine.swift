@@ -24,6 +24,9 @@ struct EngineOptions {
   var showsCursor: Bool = false
   var probeOnly: Bool = false
   var screenshotOnly: Bool = false
+  var listWindowsOnly: Bool = false
+  var windowId: CGWindowID = 0
+  var windowScreenshotOnly: Bool = false
 }
 
 func parseOptions() -> EngineOptions {
@@ -44,6 +47,12 @@ func parseOptions() -> EngineOptions {
       opts.probeOnly = true
     case "--screenshot":
       opts.screenshotOnly = true
+    case "--list-windows":
+      opts.listWindowsOnly = true
+    case "--window-screenshot":
+      opts.windowScreenshotOnly = true
+    case "--window-id":
+      if let v = nextVal(), let n = UInt32(v) { opts.windowId = n }
     case "--display-id":
       if let v = nextVal(), let n = UInt32(v) { opts.displayId = n }
     case "--width":
@@ -858,8 +867,146 @@ struct EasyRemoteMediaEngineMain {
     }
   }
 
+  static func runListWindows() async {
+    let preflight = CGPreflightScreenCaptureAccess()
+    let excludedApps: Set<String> = [
+      "Window Server", "WindowServer", "Dock", "Control Center", "ControlCenter",
+      "SystemUIServer", "NotificationCenter", "Spotlight", "Wallpaper", "loginwindow"
+    ]
+    if preflight {
+      do {
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+        var out: [[String: Any]] = []
+        for win in content.windows {
+          let frame = win.frame
+          if frame.width < 120 || frame.height < 80 { continue }
+          if win.windowLayer != 0 { continue }
+          let appName = win.owningApplication?.applicationName ?? ""
+          if appName.isEmpty || excludedApps.contains(appName) { continue }
+          let bundleId = win.owningApplication?.bundleIdentifier ?? ""
+          let title = win.title ?? ""
+          out.append([
+            "windowId": Int(win.windowID),
+            "pid": Int(win.owningApplication?.processID ?? 0),
+            "appName": appName,
+            "bundleId": bundleId,
+            "title": title.isEmpty ? appName : title,
+            "x": Int(round(frame.origin.x)),
+            "y": Int(round(frame.origin.y)),
+            "width": Int(round(frame.size.width)),
+            "height": Int(round(frame.size.height)),
+            "onScreen": win.isOnScreen,
+          ])
+        }
+        printJson(["ok": true, "screenCapturePreflight": true, "windows": out])
+        return
+      } catch {
+        // fallback to CGWindowList below
+      }
+    }
+
+    var fallbackOut: [[String: Any]] = []
+    if let list = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+      for w in list {
+        let layer = (w[kCGWindowLayer as String] as? Int) ?? 0
+        if layer != 0 { continue }
+        let owner = (w[kCGWindowOwnerName as String] as? String) ?? ""
+        if owner.isEmpty || excludedApps.contains(owner) { continue }
+        let bounds = (w[kCGWindowBounds as String] as? [String: Any]) ?? [:]
+        let width = (bounds["Width"] as? Double) ?? 0
+        let height = (bounds["Height"] as? Double) ?? 0
+        if width < 120 || height < 80 { continue }
+        let x = (bounds["X"] as? Double) ?? 0
+        let y = (bounds["Y"] as? Double) ?? 0
+        let wid = (w[kCGWindowNumber as String] as? Int) ?? 0
+        let pid = (w[kCGWindowOwnerPID as String] as? Int) ?? 0
+        let title = (w[kCGWindowName as String] as? String) ?? ""
+        let onScreen = (w[kCGWindowIsOnscreen as String] as? Bool) ?? false
+        fallbackOut.append([
+          "windowId": wid,
+          "pid": pid,
+          "appName": owner,
+          "bundleId": "",
+          "title": title.isEmpty ? owner : title,
+          "x": Int(round(x)),
+          "y": Int(round(y)),
+          "width": Int(round(width)),
+          "height": Int(round(height)),
+          "onScreen": onScreen,
+        ])
+      }
+    }
+    printJson(["ok": true, "screenCapturePreflight": preflight, "windows": fallbackOut])
+  }
+
+  static func runOneShotWindowScreenshot(opts: EngineOptions) async {
+    guard CGPreflightScreenCaptureAccess() else {
+      printJson(["ok": false, "error": "screen_recording_permission_denied"])
+      return
+    }
+    guard opts.windowId != 0 else {
+      printJson(["ok": false, "error": "missing_window_id"])
+      return
+    }
+    do {
+      let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+      guard let scWin = content.windows.first(where: { $0.windowID == opts.windowId }) else {
+        printJson(["ok": false, "error": "window_not_found"])
+        return
+      }
+      let frame = scWin.frame
+      let maxEdge = max(240, min(1920, opts.width))
+      let dw = max(1.0, frame.size.width)
+      let dh = max(1.0, frame.size.height)
+      let scale = Double(maxEdge) / max(dw, dh)
+      let thumbW = max(2, Int(dw * min(1.0, scale)) & ~1)
+      let thumbH = max(2, Int(dh * min(1.0, scale)) & ~1)
+      let filter = SCContentFilter(desktopIndependentWindow: scWin)
+      let cfg = SCStreamConfiguration()
+      cfg.width = thumbW
+      cfg.height = thumbH
+      cfg.showsCursor = false
+      cfg.capturesAudio = false
+      if #available(macOS 14.0, *) {
+        let cgImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        let ciCtx = CIContext(options: [.useSoftwareRenderer: false])
+        let img = CIImage(cgImage: cgImg)
+        let q = min(0.92, max(0.35, opts.jpegQuality))
+        if let jpg = ciCtx.jpegRepresentation(
+          of: img,
+          colorSpace: CGColorSpaceCreateDeviceRGB(),
+          options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: q]
+        ) {
+          printJson([
+            "ok": true,
+            "windowId": Int(scWin.windowID),
+            "dataUrl": "data:image/jpeg;base64,\(jpg.base64EncodedString())",
+            "width": Int(img.extent.width),
+            "height": Int(img.extent.height),
+            "x": Int(round(frame.origin.x)),
+            "y": Int(round(frame.origin.y)),
+            "boundsWidth": Int(round(frame.size.width)),
+            "boundsHeight": Int(round(frame.size.height)),
+          ])
+          return
+        }
+      }
+      printJson(["ok": false, "error": "window_screenshot_unsupported"])
+    } catch {
+      printJson(["ok": false, "error": error.localizedDescription])
+    }
+  }
+
   static func main() async {
     let opts = parseOptions()
+    if opts.listWindowsOnly {
+      await runListWindows()
+      return
+    }
+    if opts.windowScreenshotOnly {
+      await runOneShotWindowScreenshot(opts: opts)
+      return
+    }
     if opts.screenshotOnly {
       await runOneShotScreenshot(opts: opts)
       return
@@ -881,28 +1028,54 @@ struct EasyRemoteMediaEngineMain {
 
     let emitter = FrameEmitter()
     do {
-      var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-      if opts.displayId != 0 && !content.displays.contains(where: { $0.displayID == opts.displayId }) {
-        for _ in 0..<12 {
-          try await Task.sleep(nanoseconds: 150_000_000)
-          content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-          if content.displays.contains(where: { $0.displayID == opts.displayId }) {
-            break
+      var content = try await SCShareableContent.excludingDesktopWindows(opts.windowId != 0, onScreenWindowsOnly: opts.windowId == 0)
+      var scDisplay: SCDisplay? = nil
+      var scWindow: SCWindow? = nil
+
+      if opts.windowId != 0 {
+        scWindow = content.windows.first(where: { $0.windowID == opts.windowId })
+        if scWindow == nil {
+          emitter.emitStatus(["ok": false, "error": "window_not_found", "windowId": Int(opts.windowId)])
+          exit(1)
+        }
+      } else {
+        if opts.displayId != 0 && !content.displays.contains(where: { $0.displayID == opts.displayId }) {
+          for _ in 0..<12 {
+            try await Task.sleep(nanoseconds: 150_000_000)
+            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            if content.displays.contains(where: { $0.displayID == opts.displayId }) {
+              break
+            }
           }
         }
+        scDisplay =
+          content.displays.first(where: { $0.displayID == opts.displayId }) ??
+          content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ??
+          content.displays.first
+        if scDisplay == nil {
+          emitter.emitStatus(["ok": false, "error": "no_sc_display_available"])
+          exit(1)
+        }
       }
-      let targetDisplay =
-        content.displays.first(where: { $0.displayID == opts.displayId }) ??
-        content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ??
-        content.displays.first
 
-      guard let display = targetDisplay else {
-        emitter.emitStatus(["ok": false, "error": "no_sc_display_available"])
-        exit(1)
+      let filter: SCContentFilter
+      var resolvedCapW = opts.width
+      var resolvedCapH = opts.height
+      if let targetWin = scWindow {
+        filter = SCContentFilter(desktopIndependentWindow: targetWin)
+        let f = targetWin.frame
+        let winW = max(2.0, f.size.width * 2.0)
+        let winH = max(2.0, f.size.height * 2.0)
+        let maxW = Double(max(320, opts.width))
+        let maxH = Double(max(240, opts.height))
+        let scale = min(1.0, min(maxW / winW, maxH / winH))
+        resolvedCapW = max(2, Int(winW * scale) & ~1)
+        resolvedCapH = max(2, Int(winH * scale) & ~1)
+      } else {
+        let excluded = privacyExcludedWindows(from: content)
+        filter = SCContentFilter(display: scDisplay!, excludingWindows: excluded)
       }
 
-      let excluded = privacyExcludedWindows(from: content)
-      let filter = SCContentFilter(display: display, excludingWindows: excluded)
       let cfg = SCStreamConfiguration()
       if opts.audioOnly {
         cfg.width = 64
@@ -911,8 +1084,8 @@ struct EasyRemoteMediaEngineMain {
         cfg.showsCursor = false
         cfg.capturesAudio = true
       } else {
-        var capW = opts.width
-        var capH = opts.height
+        var capW = resolvedCapW
+        var capH = resolvedCapH
         if opts.codec == "jpeg" {
           let maxEdge = max(capW, capH)
           if maxEdge > 1440 {
@@ -921,11 +1094,13 @@ struct EasyRemoteMediaEngineMain {
             capH = max(2, Int(Double(capH) * scale) & ~1)
           }
         }
+        resolvedCapW = capW
+        resolvedCapH = capH
         cfg.width = capW
         cfg.height = capH
         cfg.minimumFrameInterval = CMTimeMake(value: 1, timescale: Int32(opts.fps))
         cfg.showsCursor = opts.showsCursor
-        cfg.capturesAudio = opts.captureAudio
+        cfg.capturesAudio = scWindow != nil ? false : opts.captureAudio
         if #available(macOS 14.0, *), opts.codec != "jpeg" {
           cfg.captureResolution = .best
           cfg.scalesToFit = false
@@ -962,9 +1137,12 @@ struct EasyRemoteMediaEngineMain {
 
       let delegate = CaptureDelegate(opts: opts, emitter: emitter, vtEncoder: vtEncoder)
       if !opts.audioOnly {
+        let targetDisplayForInit = scDisplay ?? content.displays.first
         delegate.onNeedSharpRefresh = {
           Task {
-            await captureInitialFrame(display: display, filter: filter, cfg: cfg, delegate: delegate)
+            if let d = targetDisplayForInit {
+              await captureInitialFrame(display: d, filter: filter, cfg: cfg, delegate: delegate)
+            }
           }
         }
       }
@@ -974,7 +1152,7 @@ struct EasyRemoteMediaEngineMain {
       if !opts.audioOnly {
         try stream.addStreamOutput(delegate, type: .screen, sampleHandlerQueue: videoQueue)
       }
-      if opts.captureAudio || opts.audioOnly {
+      if scWindow == nil && (opts.captureAudio || opts.audioOnly) {
         try stream.addStreamOutput(delegate, type: .audio, sampleHandlerQueue: audioQueue)
       }
       let wsCenter = NSWorkspace.shared.notificationCenter
@@ -991,14 +1169,15 @@ struct EasyRemoteMediaEngineMain {
 
       try await stream.startCapture()
 
-      emitter.emitStatus([
+      var startedPayload: [String: Any] = [
         "ok": true,
         "event": "started",
-        "displayId": Int(display.displayID),
-        "width": opts.width,
-        "height": opts.height,
-        "pixelWidth": opts.width,
-        "pixelHeight": opts.height,
+        "displayId": Int(scDisplay?.displayID ?? 0),
+        "windowId": Int(scWindow?.windowID ?? 0),
+        "width": resolvedCapW,
+        "height": resolvedCapH,
+        "pixelWidth": resolvedCapW,
+        "pixelHeight": resolvedCapH,
         "fps": opts.fps,
         "bitrate": opts.bitrate,
         "codec": opts.codec,
@@ -1008,16 +1187,23 @@ struct EasyRemoteMediaEngineMain {
         "hdrActive": vtEncoder?.hdrActive ?? false,
         "maxGopSec": 10,
         "showsCursor": opts.showsCursor,
-        "audio": opts.captureAudio,
+        "audio": scWindow == nil && opts.captureAudio,
         "audioOnly": opts.audioOnly
-      ])
+      ]
+      if let targetWin = scWindow {
+        startedPayload["windowX"] = Int(round(targetWin.frame.origin.x))
+        startedPayload["windowY"] = Int(round(targetWin.frame.origin.y))
+        startedPayload["windowW"] = Int(round(targetWin.frame.size.width))
+        startedPayload["windowH"] = Int(round(targetWin.frame.size.height))
+      }
+      emitter.emitStatus(startedPayload)
 
-      if !opts.audioOnly {
+      if !opts.audioOnly, let initDisplay = scDisplay ?? content.displays.first {
         Task {
-          await captureInitialFrame(display: display, filter: filter, cfg: cfg, delegate: delegate)
+          await captureInitialFrame(display: initDisplay, filter: filter, cfg: cfg, delegate: delegate)
           try? await Task.sleep(nanoseconds: 400_000_000)
           if !delegate.hasEmittedFrame() {
-            await captureInitialFrame(display: display, filter: filter, cfg: cfg, delegate: delegate)
+            await captureInitialFrame(display: initDisplay, filter: filter, cfg: cfg, delegate: delegate)
           }
         }
       }
@@ -1036,7 +1222,9 @@ struct EasyRemoteMediaEngineMain {
             continue
           }
           if !opts.audioOnly && delegate.needsKeyframeSnapshot() {
-            await captureInitialFrame(display: display, filter: filter, cfg: cfg, delegate: delegate)
+            if let kd = scDisplay ?? content.displays.first {
+              await captureInitialFrame(display: kd, filter: filter, cfg: cfg, delegate: delegate)
+            }
           }
         } else if cmd == "reconfigure" {
           let newBr = (json["bitrate"] as? NSNumber)?.int32Value
@@ -1072,8 +1260,8 @@ struct EasyRemoteMediaEngineMain {
           }
           if needStreamUpdate {
             try? await stream.updateConfiguration(cfg)
-            if !opts.audioOnly {
-              await captureInitialFrame(display: display, filter: filter, cfg: cfg, delegate: delegate)
+            if !opts.audioOnly, let rd = scDisplay ?? content.displays.first {
+              await captureInitialFrame(display: rd, filter: filter, cfg: cfg, delegate: delegate)
             }
           }
           emitter.emitStatus([

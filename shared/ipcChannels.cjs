@@ -131,6 +131,25 @@ const IPC_CHANNELS = {
   UPDATE_INSTALL: 'native:updateInstall',
   UPDATE_OPEN_DMG: 'native:updateOpenDmg',
   UPDATE_TRAY_STATUS: 'native:updateTrayStatus',
+  PLUGIN_LIST: 'native:pluginList',
+  PLUGIN_CATALOG: 'native:pluginCatalog',
+  PLUGIN_SET_ENABLED: 'native:pluginSetEnabled',
+  PLUGIN_SAVE_CONFIG: 'native:pluginSaveConfig',
+  PLUGIN_HEALTH: 'native:pluginHealth',
+  PLUGIN_DISCOVER: 'native:pluginDiscover',
+  PLUGIN_LAUNCH: 'native:pluginLaunch',
+  PLUGIN_INSTALL: 'native:pluginInstall',
+  PLUGIN_UNINSTALL: 'native:pluginUninstall',
+  PLUGIN_SCAFFOLD: 'native:pluginScaffold',
+  PLUGIN_RELOAD: 'native:pluginReload',
+  PLUGIN_LOGS: 'native:pluginLogs',
+  PLUGIN_OPEN_DIR: 'native:pluginOpenDir',
+  PLUGIN_SESSION_START: 'native:pluginSessionStart',
+  PLUGIN_SESSION_INPUT: 'native:pluginSessionInput',
+  PLUGIN_SESSION_ACTION: 'native:pluginSessionAction',
+  PLUGIN_SESSION_RESIZE: 'native:pluginSessionResize',
+  PLUGIN_SESSION_ACK: 'native:pluginSessionAck',
+  PLUGIN_SESSION_STOP: 'native:pluginSessionStop',
 }
 
 const IPC_EVENTS = {
@@ -151,6 +170,11 @@ const IPC_EVENTS = {
   REMOTE_PORT_CLOSED: 'native:remotePortClosed',
   UPDATE_STATE_CHANGED: 'native:updateStateChanged',
   APP_POWER_STATE: 'native:appPowerState',
+  PLUGIN_SESSION_FRAME: 'native:pluginSessionFrame',
+  PLUGIN_SESSION_TERMINAL: 'native:pluginSessionTerminal',
+  PLUGIN_SESSION_STATE: 'native:pluginSessionState',
+  PLUGIN_SESSION_STOPPED: 'native:pluginSessionStopped',
+  PLUGIN_LOG: 'native:pluginLog',
 }
 
 module.exports = { IPC_CHANNELS, IPC_EVENTS }

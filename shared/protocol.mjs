@@ -159,6 +159,18 @@ export const RPC_ACTIONS = {
   CHROME_RESIZE: 'chrome:resize',
   CHROME_INPUT: 'chrome:input',
   CHROME_ACK_FRAME: 'chrome:ack_frame',
+  PLUGIN_LIST: 'plugin:list',
+  PLUGIN_SET_ENABLED: 'plugin:set_enabled',
+  PLUGIN_SAVE_CONFIG: 'plugin:save_config',
+  PLUGIN_HEALTH: 'plugin:health',
+  PLUGIN_DISCOVER: 'plugin:discover',
+  PLUGIN_LAUNCH: 'plugin:launch',
+  PLUGIN_SESSION_START: 'plugin:session_start',
+  PLUGIN_SESSION_INPUT: 'plugin:session_input',
+  PLUGIN_SESSION_ACTION: 'plugin:session_action',
+  PLUGIN_SESSION_RESIZE: 'plugin:session_resize',
+  PLUGIN_SESSION_ACK: 'plugin:session_ack',
+  PLUGIN_SESSION_STOP: 'plugin:session_stop',
 }
 
 export function buildLocalAbilityMap({

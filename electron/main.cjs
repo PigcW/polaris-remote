@@ -956,6 +956,21 @@ app.whenReady().then(async () => {
     onChromeStopped: (info) => {
       broadcastToRenderers(IPC_EVENTS.CHROME_STOPPED, info)
     },
+    onPluginSessionFrame: (frame) => {
+      broadcastToRenderers(IPC_EVENTS.PLUGIN_SESSION_FRAME, frame)
+    },
+    onPluginSessionTerminal: (payload) => {
+      broadcastToRenderers(IPC_EVENTS.PLUGIN_SESSION_TERMINAL, payload)
+    },
+    onPluginSessionState: (state) => {
+      broadcastToRenderers(IPC_EVENTS.PLUGIN_SESSION_STATE, state)
+    },
+    onPluginSessionStopped: (info) => {
+      broadcastToRenderers(IPC_EVENTS.PLUGIN_SESSION_STOPPED, info)
+    },
+    onPluginLog: (entry) => {
+      broadcastToRenderers(IPC_EVENTS.PLUGIN_LOG, entry)
+    },
     onPortData: (connId, base64) => {
       broadcastToRenderers(IPC_EVENTS.REMOTE_PORT_DATA, { connId, base64 })
     },

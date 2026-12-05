@@ -76,6 +76,9 @@ import {
   parseTailscaleStatusJson,
 } from '../shared/tailscale.mjs'
 import { probeDirectEndpoints } from '../runtime/subsystems/tailscaleService.mjs'
+import { PluginManager } from '../runtime/subsystems/pluginManager.mjs'
+import { normalizePluginConfig, validatePluginManifest } from '../shared/pluginProtocol.mjs'
+import { BUILTIN_PLUGIN_CATALOG } from '../shared/pluginCatalog.mjs'
 import {
   createWorkspaceCa,
   importDeviceCertificate,
@@ -111,6 +114,142 @@ const ROOT = path.resolve(__dirname, '..')
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms))
+}
+
+async function testPluginCenterAndUniversalControl(tempHome) {
+  // 1. Validate shared plugin protocol helpers
+  const validCheck = validatePluginManifest({
+    protocolVersion: 1,
+    id: 'dev.contract.demo',
+    name: '契约测试插件',
+    version: '0.1.0',
+    driverType: 'stdio-driver',
+    runtime: 'node',
+    entry: 'driver.mjs',
+    permissions: ['screen-capture', 'input-control'],
+    configSchema: [
+      { key: 'fps', label: 'FPS', type: 'number', default: 12 },
+      { key: 'preferCdp', label: 'Prefer CDP', type: 'boolean', default: true },
+    ],
+  })
+  assert.equal(validCheck.ok, true, 'valid manifest should pass validation')
+  const normalizedCfg = normalizePluginConfig(validCheck.manifest.configSchema, { fps: '24' })
+  assert.equal(normalizedCfg.fps, 24)
+  assert.equal(normalizedCfg.preferCdp, true)
+
+  const invalidCheck = validatePluginManifest({ id: 'BAD ID', name: '', version: 'x', driverType: 'invalid' })
+  assert.equal(invalidCheck.ok, false, 'invalid manifest should fail validation')
+
+  // 2. Verify Cloudflare Pages registry.json mirrors BUILTIN_PLUGIN_CATALOG
+  const registryPath = path.join(ROOT, 'site', 'plugins', 'registry.json')
+  const registryJson = JSON.parse(fs.readFileSync(registryPath, 'utf8'))
+  assert.ok(Array.isArray(registryJson.plugins), 'registry.json should contain plugins array')
+  for (const catEntry of BUILTIN_PLUGIN_CATALOG) {
+    assert.ok(
+      registryJson.plugins.some((p) => p.id === catEntry.id),
+      `registry.json missing catalog plugin: ${catEntry.id}`
+    )
+  }
+
+  // 3. Test real PluginManager lifecycle (built-ins + scaffold + session.frame + input/action + cleanup)
+  const receivedFrames = []
+  const userPluginsDir = path.join(tempHome, 'user-plugins')
+  const stateFile = path.join(tempHome, 'plugins-state.json')
+  const manager = new PluginManager({
+    appRoot: ROOT,
+    builtinPluginsDir: path.join(ROOT, 'plugins'),
+    userPluginsDir,
+    stateFile,
+    onSessionFrame: (frame) => receivedFrames.push(frame),
+  })
+
+  try {
+    const listed = manager.listPlugins()
+    assert.equal(listed.ok, true)
+    const ids = new Set(listed.plugins.map((p) => p.id))
+    for (const requiredId of [
+      'polaris.app.remote',
+      'polaris.android.adb',
+      'polaris.kvm.web',
+      'polaris.protocol.vnc',
+      'polaris.machine.ssh',
+    ]) {
+      assert.ok(ids.has(requiredId), `Expected built-in plugin loaded: ${requiredId}`)
+    }
+
+    // WebView bridge plugin (zero-process KVM / Web console)
+    const kvmHealth = await manager.checkPluginHealth('polaris.kvm.web')
+    assert.equal(kvmHealth.ok, true)
+    assert.equal(kvmHealth.status, 'ready')
+    const kvmTargets = await manager.discoverTargets('polaris.kvm.web')
+    assert.equal(kvmTargets.ok, true)
+    assert.ok(kvmTargets.targets.length >= 1)
+    const kvmSess = await manager.startSession('polaris.kvm.web', { targetId: kvmTargets.targets[0].id })
+    assert.equal(kvmSess.ok, true)
+    assert.equal(kvmSess.streamMode, 'webview')
+    await manager.stopSession(kvmSess.sessionId)
+
+    // Scaffold an out-of-process Node.js stdio-driver plugin and drive a live frame session
+    const scaffoldRes = manager.scaffoldPlugin({
+      id: 'dev.test.screen',
+      name: '契约屏幕测试驱动',
+      category: 'custom',
+      driverType: 'stdio-driver',
+      runtime: 'node',
+    })
+    assert.equal(scaffoldRes.ok, true, `scaffoldPlugin failed: ${scaffoldRes.error}`)
+
+    const devHealth = await manager.checkPluginHealth('dev.test.screen')
+    assert.equal(devHealth.ok, true)
+    assert.equal(devHealth.status, 'ready')
+
+    const devDiscover = await manager.discoverTargets('dev.test.screen')
+    assert.equal(devDiscover.ok, true)
+    assert.ok(devDiscover.targets.some((t) => t.id === 'demo-screen-1'))
+
+    const sessRes = await manager.startSession('dev.test.screen', { targetId: 'demo-screen-1' })
+    assert.equal(sessRes.ok, true)
+    assert.equal(sessRes.streamMode, 'frames')
+
+    const deadline = Date.now() + 4000
+    while (receivedFrames.length === 0 && Date.now() < deadline) {
+      await sleep(50)
+    }
+    assert.ok(receivedFrames.length >= 1, 'Expected at least 1 session.frame notification from scaffolded driver')
+    assert.ok(String(receivedFrames[0].dataUrl || '').startsWith('data:image/svg+xml'))
+
+    const inputRes = await manager.sendSessionInput(sessRes.sessionId, {
+      kind: 'mouse_down',
+      nx: 0.42,
+      ny: 0.64,
+      button: 'left',
+    })
+    assert.equal(inputRes.ok, true)
+
+    const actionRes = await manager.runSessionAction(sessRes.sessionId, 'refresh')
+    assert.equal(actionRes.ok, true)
+
+    await manager.stopSession(sessRes.sessionId)
+    const uninstallRes = manager.uninstallPlugin('dev.test.screen')
+    assert.equal(uninstallRes.ok, true)
+
+    // Built-in polaris.app.remote health & window enumeration check on macOS
+    const appHealth = await manager.checkPluginHealth('polaris.app.remote')
+    assert.equal(appHealth.ok, true)
+    if (process.platform === 'darwin') {
+      const engineBin = path.join(ROOT, 'native', 'bin', 'easyremote-media-engine')
+      if (fs.existsSync(engineBin)) {
+        const winOut = JSON.parse(
+          execFileSync(engineBin, ['--list-windows'], { encoding: 'utf8', timeout: 8000 })
+        )
+        assert.equal(winOut.ok, true)
+        assert.ok(Array.isArray(winOut.windows))
+      }
+    }
+  } finally {
+    manager.dispose()
+  }
+  console.log('[PASS] 15. Plugin Center & PUPP v1 runtime (5 built-ins, scaffold stdio-driver, webview bridge, media windows)')
 }
 
 function testStaticContracts() {
@@ -2440,6 +2579,7 @@ async function main() {
     await testZeroServerFoundation(tempHome)
     await testSessionLifecycleHardening(tempHome)
     testUniversalControlCoexistenceAndIdleHygiene()
+    await testPluginCenterAndUniversalControl(tempHome)
     console.log('ALL CONTRACT & REGRESSION TESTS PASSED!')
   } finally {
     fs.rmSync(tempHome, { recursive: true, force: true })
