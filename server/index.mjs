@@ -31,7 +31,7 @@ import { startDiscoveryBeacon } from './modules/discoveryBeacon.mjs'
 import { loadCommercialExtension } from './modules/commercialExtension.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-let APP_VERSION = '1.0.6'
+let APP_VERSION = '1.0.7'
 try {
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'))
   if (typeof pkg.version === 'string' && pkg.version.trim()) {

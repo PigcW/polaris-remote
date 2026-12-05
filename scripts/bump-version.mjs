@@ -163,6 +163,13 @@ function main() {
     )
   }
 
+  replaceInFile(
+    'site/index.html',
+    (s) => s.split(`v${current}`).join(`v${next}`),
+    dryRun,
+    changed
+  )
+
   console.log(
     JSON.stringify(
       {

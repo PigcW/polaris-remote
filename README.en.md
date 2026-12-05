@@ -23,7 +23,7 @@
     <img src="https://img.shields.io/github/actions/workflow/status/ehomekevin/polaris-remote/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=9CC2FF&label=CI&labelColor=13151A" alt="CI Status" />
   </a>
   <a href="https://github.com/ehomekevin/polaris-remote/releases">
-    <img src="https://img.shields.io/badge/release-v1.0.6-5E97FF?style=flat-square&logo=apple&logoColor=F4F5F7&labelColor=13151A" alt="Version v1.0.6" />
+    <img src="https://img.shields.io/badge/release-v1.0.7-5E97FF?style=flat-square&logo=apple&logoColor=F4F5F7&labelColor=13151A" alt="Version v1.0.7" />
   </a>
   <img src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Web-1C1F26?style=flat-square&labelColor=13151A" alt="Platform macOS Web" />
   <a href="./LICENSE">

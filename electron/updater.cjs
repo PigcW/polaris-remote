@@ -61,7 +61,7 @@ function readAppVersion() {
   } catch {
     // ignore
   }
-  return '1.0.6'
+  return '1.0.7'
 }
 
 const APP_VERSION = readAppVersion()
