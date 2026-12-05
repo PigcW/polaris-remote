@@ -2,6 +2,7 @@ import { DurableObject } from 'cloudflare:workers'
 import { getDefaultIceServers } from '../../../shared/endpoints.mjs'
 import { API_PATHS, ERROR_CODES, WS_TYPES } from '../../../shared/protocol.mjs'
 import { maskPhone, parseAccountIdentifier } from '../../../shared/accountIdentity.mjs'
+import { sanitizeWorkspaceId } from '../../../shared/tailscale.mjs'
 import { SECOND_SCREEN_HTML } from './secondScreenHtml'
 
 const PBKDF2_ITERATIONS = 100_000
@@ -118,11 +119,44 @@ interface PeerAttachment {
   allowSameAccountControl?: boolean
   assistCode?: string
   allowAssist?: boolean
+  publicKeyHex?: string
+  fingerprint?: string
+  workspaceId?: string
   role: 'peer' | 'second_screen' | 'tunnel'
   secondScreenToken?: string
   receiverId?: string
   tunnelId?: string
   tunnelRole?: 'controller' | 'host'
+}
+
+function sanitizeDirectEndpoints(list: any): Record<string, any>[] {
+  if (!Array.isArray(list)) return []
+  const seen = new Set<string>()
+  const out: Record<string, any>[] = []
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue
+    const wsUrl = String(item.wsUrl || '').trim().slice(0, 256)
+    if (!/^wss?:\/\/[^/\s]+/i.test(wsUrl) || seen.has(wsUrl)) continue
+    seen.add(wsUrl)
+    const kind = item.kind === 'lan' || item.kind === 'ipv6' || item.kind === 'mesh' ? item.kind : 'mesh'
+    const host = String(item.host || '').trim().slice(0, 128)
+    const port = Math.max(1, Math.min(65535, Number(item.port) || 9446))
+    const label = String(item.label || '').trim().slice(0, 64)
+    const dnsName = item.dnsName ? String(item.dnsName).trim().slice(0, 128) : ''
+    const meshProvider =
+      item.meshProvider === 'tailscale' || item.meshProvider === 'generic' ? item.meshProvider : ''
+    out.push({
+      kind,
+      ...(label ? { label } : {}),
+      host,
+      port,
+      wsUrl,
+      ...(dnsName ? { dnsName } : {}),
+      ...(meshProvider ? { meshProvider } : {}),
+    })
+    if (out.length >= 8) break
+  }
+  return out
 }
 
 const TUNNEL_ID_RE = /^[a-zA-Z0-9_-]{4,80}$/
@@ -618,7 +652,11 @@ export class EasyRemoteSignalHub extends DurableObject<Env> {
             }
           }
         }
-        ws.send(JSON.stringify({ type: 'peers:list', peers, offlineDevices }))
+        const visiblePeers =
+          att?.workspaceId && !att?.accountId
+            ? peers.filter((p) => p.workspaceId === att.workspaceId)
+            : peers
+        ws.send(JSON.stringify({ type: 'peers:list', peers: visiblePeers, offlineDevices }))
       } catch {
         // ignore stale socket
       }
@@ -784,6 +822,9 @@ export class EasyRemoteSignalHub extends DurableObject<Env> {
         allowSameAccountControl: msg.allowSameAccountControl !== false,
         assistCode: String(msg.assistCode || ''),
         allowAssist: Boolean(msg.allowAssist),
+        publicKeyHex: String(msg.publicKeyHex || '').trim().toLowerCase(),
+        fingerprint: String(msg.fingerprint || '').trim(),
+        workspaceId: sanitizeWorkspaceId(String(msg.workspaceId || '')),
       }
       ws.serializeAttachment(att)
       this.sessions.set(ws, att)
@@ -811,6 +852,10 @@ export class EasyRemoteSignalHub extends DurableObject<Env> {
         allowAssist: Boolean(msg.allowAssist),
         capabilities: msg.capabilities || {},
         abilityMap: msg.abilityMap || null,
+        publicKeyHex: att.publicKeyHex || '',
+        fingerprint: att.fingerprint || '',
+        workspaceId: att.workspaceId || '',
+        directEndpoints: sanitizeDirectEndpoints(msg.directEndpoints),
         status: 'online',
         ip: 'CF-Edge',
         connectedAt: Date.now(),
@@ -864,7 +909,11 @@ export class EasyRemoteSignalHub extends DurableObject<Env> {
         const rows = this.ctx.storage.sql
           .exec<{ meta_json: string }>('SELECT meta_json FROM peers ORDER BY updated_at DESC')
           .toArray()
-        const peers = rows.map((r) => JSON.parse(r.meta_json))
+        const rawPeers = rows.map((r) => JSON.parse(r.meta_json))
+        const peers =
+          att.workspaceId && !att.accountId
+            ? rawPeers.filter((p) => p.workspaceId === att.workspaceId)
+            : rawPeers
         ws.send(JSON.stringify({ type: 'peers:list', peers, offlineDevices: [] }))
       } else {
         this.broadcastPeers()
@@ -908,6 +957,15 @@ export class EasyRemoteSignalHub extends DurableObject<Env> {
       }
       if (typeof msg.allowAssist === 'boolean') senderAtt.allowAssist = msg.allowAssist
       if (typeof msg.assistCode === 'string') senderAtt.assistCode = msg.assistCode
+      if (typeof msg.publicKeyHex === 'string' && msg.publicKeyHex.trim()) {
+        senderAtt.publicKeyHex = msg.publicKeyHex.trim().toLowerCase()
+      }
+      if (typeof msg.fingerprint === 'string' && msg.fingerprint.trim()) {
+        senderAtt.fingerprint = msg.fingerprint.trim()
+      }
+      if (typeof msg.workspaceId === 'string') {
+        senderAtt.workspaceId = sanitizeWorkspaceId(msg.workspaceId)
+      }
       ws.serializeAttachment(senderAtt)
       this.sessions.set(ws, senderAtt)
 
@@ -920,6 +978,10 @@ export class EasyRemoteSignalHub extends DurableObject<Env> {
         meta.accountId = senderAtt.accountId
         meta.allowSameAccountControl = senderAtt.allowSameAccountControl
         meta.allowAssist = senderAtt.allowAssist
+        if (senderAtt.publicKeyHex) meta.publicKeyHex = senderAtt.publicKeyHex
+        if (senderAtt.fingerprint) meta.fingerprint = senderAtt.fingerprint
+        if (typeof msg.workspaceId === 'string') meta.workspaceId = senderAtt.workspaceId || ''
+        if (Array.isArray(msg.directEndpoints)) meta.directEndpoints = sanitizeDirectEndpoints(msg.directEndpoints)
         if (typeof msg.macAddress === 'string') meta.macAddress = msg.macAddress
         if (typeof msg.status === 'string') meta.status = msg.status
         if (Array.isArray(msg.monitors)) meta.monitors = msg.monitors
@@ -973,6 +1035,9 @@ export class EasyRemoteSignalHub extends DurableObject<Env> {
       const sameAccount = Boolean(
         senderAtt?.accountId && targetAtt?.accountId && senderAtt.accountId === targetAtt.accountId
       )
+      const sameWorkspace = Boolean(
+        senderAtt?.workspaceId && targetAtt?.workspaceId && senderAtt.workspaceId === targetAtt.workspaceId
+      )
       if (sameAccount && targetAtt?.allowSameAccountControl === false) {
         ws.send(
           JSON.stringify({
@@ -985,7 +1050,10 @@ export class EasyRemoteSignalHub extends DurableObject<Env> {
         return
       }
       const bypassCode = Boolean(
-        msg.requireCode && sameAccount && targetAtt?.allowSameAccountControl !== false && !msg.assistCode
+        msg.requireCode &&
+          !msg.assistCode &&
+          ((sameAccount && targetAtt?.allowSameAccountControl !== false) ||
+            (sameWorkspace && msg.peerAuth?.publicKeyHex))
       )
       if (msg.requireCode && !bypassCode) {
         if (!targetAtt?.allowAssist) {
@@ -1021,7 +1089,13 @@ export class EasyRemoteSignalHub extends DurableObject<Env> {
           String(msg.assistCode || '').toUpperCase() === targetAtt.assistCode.toUpperCase()
       )
       const autoAccept = (sameAccount && targetAtt?.allowSameAccountControl !== false) || matchedCode
-      const reason = sameAccount ? 'same_account' : matchedCode ? 'assist_code' : 'confirmation'
+      const reason = sameAccount
+        ? 'same_account'
+        : matchedCode
+          ? 'assist_code'
+          : sameWorkspace
+            ? 'workspace_ca'
+            : 'confirmation'
       targetWs.send(
         JSON.stringify({
           type: 'session:incoming',
@@ -1030,6 +1104,11 @@ export class EasyRemoteSignalHub extends DurableObject<Env> {
           fromAccountId: senderAtt?.accountId || '',
           fromName: senderAtt?.name || 'Edge Peer',
           fromOs: senderAtt?.os || 'macos',
+          fromPublicKeyHex: senderAtt?.publicKeyHex || msg.peerAuth?.publicKeyHex || '',
+          fromFingerprint: senderAtt?.fingerprint || msg.peerAuth?.fingerprint || '',
+          fromWorkspaceId: senderAtt?.workspaceId || '',
+          sameWorkspace,
+          peerAuth: msg.peerAuth || null,
           mode: msg.mode || 'control',
           sameAccount,
           autoAccept,
@@ -1133,7 +1212,8 @@ export default {
         }
       )
     }
-    const hubName = url.searchParams.get('hub') || 'default'
+    const wsRoom = sanitizeWorkspaceId(url.searchParams.get('workspaceId') || '')
+    const hubName = url.searchParams.get('hub') || (wsRoom ? `ws:${wsRoom}` : 'default')
     const stub = env.SIGNAL_HUB.getByName(hubName)
     return stub.fetch(request)
   },

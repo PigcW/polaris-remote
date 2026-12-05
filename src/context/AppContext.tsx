@@ -25,9 +25,11 @@ import {
 import {
   DeviceIdentitySummary,
   DirectConnectEndpoint,
+  KnownPeerEndpointRecord,
   NativeDisplayMode,
   PrivacyPermissionsReport,
   ScannedPortService,
+  TailscaleStatusResult,
   TrustedPeerRecord,
   WorkspaceCaSummary,
 } from '../types/native'
@@ -53,6 +55,7 @@ import {
   LEGACY_NODE_URL_SETS,
 } from '../../shared/endpoints.mjs'
 import { parseDirectConnectUri } from '../../shared/directConnect.mjs'
+import { buildWorkspaceRendezvousUrl } from '../../shared/tailscale.mjs'
 import { toRtcIceServers } from '../../shared/customRelayParser.mjs'
 import {
   computeMobileControllerDisplaySpec,
@@ -224,6 +227,18 @@ interface AppContextValue {
   revokeWorkspaceDevice: (publicKeyHex: string) => Promise<{ ok: boolean; error?: string }>
   revokeTrustedPeer: (publicKeyHex: string) => Promise<void>
   connectDirectUri: (raw: string) => Promise<boolean>
+  tailscaleStatus: TailscaleStatusResult | null
+  tailscaleLoading: boolean
+  refreshTailscaleStatus: (opts?: { probePolaris?: boolean }) => Promise<TailscaleStatusResult | null>
+  knownPeerEndpoints: KnownPeerEndpointRecord[]
+  connectSmartPeer: (target: {
+    publicKeyHex?: string
+    directEndpoints?: Array<Record<string, any>>
+    wsUrl?: string
+    name?: string
+    codeId?: string
+  }) => Promise<boolean>
+  connectWorkspaceBlindSignaling: (baseUrl: string) => Promise<boolean>
   activeControlledSession: ControlledSessionBannerState | null
   controlledSessions: ControlledSessionBannerState[]
   disconnectControlledSession: (sessionId?: string) => void
@@ -622,6 +637,10 @@ export const AppProvider: React.FC<{
   const [directEndpoints, setDirectEndpoints] = useState<DirectConnectEndpoint[]>([])
   const [workspaceCa, setWorkspaceCa] = useState<WorkspaceCaSummary | null>(null)
   const [trustedPeers, setTrustedPeers] = useState<TrustedPeerRecord[]>([])
+  const [tailscaleStatus, setTailscaleStatus] = useState<TailscaleStatusResult | null>(null)
+  const [tailscaleLoading, setTailscaleLoading] = useState(false)
+  const [knownPeerEndpoints, setKnownPeerEndpoints] = useState<KnownPeerEndpointRecord[]>([])
+  const recordedEndpointHashRef = useRef<Map<string, string>>(new Map())
   const [accessibilityTrusted, setAccessibilityTrusted] = useState<boolean | null>(null)
   const [screenRecordingGranted, setScreenRecordingGranted] = useState<boolean | null>(null)
   const screenRecordingGrantedRef = useRef<boolean>(false)
@@ -1597,6 +1616,22 @@ export const AppProvider: React.FC<{
         })
         .catch(() => {})
     }
+    if (bridge.peerListEndpoints) {
+      bridge
+        .peerListEndpoints()
+        .then((res) => {
+          if (res?.ok && Array.isArray(res.records)) setKnownPeerEndpoints(res.records)
+        })
+        .catch(() => {})
+    }
+    if (bridge.tailscaleGetStatus) {
+      bridge
+        .tailscaleGetStatus({ polarisPort: 9446, probePolaris: false, timeoutMs: 1200 })
+        .then((res) => {
+          if (res?.ok) setTailscaleStatus(res)
+        })
+        .catch(() => {})
+    }
 
     bridge.getSystemInfo().then((info) => {
       setAccessibilityTrusted(info.accessibilityTrusted)
@@ -1605,7 +1640,9 @@ export const AppProvider: React.FC<{
       screenRecordingGrantedRef.current = granted
       if (info.abilityMap) setLocalAbilityMap(info.abilityMap)
       if (info.deviceIdentity?.publicKeyHex) setDeviceIdentity(info.deviceIdentity)
-      if (Array.isArray(info.directEndpoints)) setDirectEndpoints(info.directEndpoints)
+      if (Array.isArray(info.directEndpoints) && info.directEndpoints.length > 0) {
+        setDirectEndpoints((prev) => (prev.length > 0 ? prev : info.directEndpoints!))
+      }
       if (info.defaultSignalingUrl) {
         const hasBuildCloudDefault = Boolean(String((import.meta as any)?.env?.VITE_DEFAULT_SIGNALING_URL || '').trim())
         setSettings((prev) => {
@@ -2764,6 +2801,38 @@ export const AppProvider: React.FC<{
         if (Array.isArray(msg.offlineDevices)) {
           setOfflineBoundPeers(msg.offlineDevices)
         }
+        const recordFn = window.easyRemoteNative?.peerRecordEndpoints
+        if (recordFn) {
+          for (const p of msg.peers) {
+            if (!p || p.clientId === clientId || !p.publicKeyHex) continue
+            if (!Array.isArray(p.directEndpoints) || p.directEndpoints.length === 0) continue
+            const sig =
+              p.directEndpoints
+                .map((ep: any) => String(ep?.wsUrl || ''))
+                .sort()
+                .join('|') +
+              '::' +
+              String(p.workspaceId || '')
+            if (recordedEndpointHashRef.current.get(p.publicKeyHex) === sig) continue
+            recordedEndpointHashRef.current.set(p.publicKeyHex, sig)
+            void recordFn({
+              publicKeyHex: p.publicKeyHex,
+              fingerprint: p.fingerprint || '',
+              workspaceId: p.workspaceId || '',
+              name: p.name || 'Polaris Peer',
+              os: p.os || 'unknown',
+              clientId: p.clientId || '',
+              source: 'signaling-gossip',
+              endpoints: p.directEndpoints,
+            })
+              .then((saved) => {
+                if (saved?.ok && Array.isArray(saved.records)) {
+                  setKnownPeerEndpoints(saved.records)
+                }
+              })
+              .catch(() => {})
+          }
+        }
         return
       }
 
@@ -3711,11 +3780,13 @@ export const AppProvider: React.FC<{
       publicKeyHex: deviceIdentity?.publicKeyHex || undefined,
       fingerprint: deviceIdentity?.fingerprint || undefined,
       workspaceId: workspaceCa?.configured ? workspaceCa.workspaceId : undefined,
+      directEndpoints: directEndpoints.length > 0 ? directEndpoints : undefined,
     })
   }, [
     clientId,
     deviceIdentity?.fingerprint,
     deviceIdentity?.publicKeyHex,
+    directEndpoints,
     isElectronRuntime,
     localAbilityMap,
     localAllowAssist,
@@ -3889,6 +3960,29 @@ export const AppProvider: React.FC<{
     if (bridge.peerListTrusted) {
       const trRes = await bridge.peerListTrusted().catch(() => null)
       if (trRes?.ok && Array.isArray(trRes.peers)) setTrustedPeers(trRes.peers)
+    }
+    if (bridge.peerListEndpoints) {
+      const epRes = await bridge.peerListEndpoints().catch(() => null)
+      if (epRes?.ok && Array.isArray(epRes.records)) setKnownPeerEndpoints(epRes.records)
+    }
+  }, [])
+
+  const refreshTailscaleStatus = useCallback(async (opts?: { probePolaris?: boolean }) => {
+    const fn = window.easyRemoteNative?.tailscaleGetStatus
+    if (!fn) return null
+    setTailscaleLoading(true)
+    try {
+      const res = await fn({
+        polarisPort: 9446,
+        probePolaris: opts?.probePolaris !== false,
+        timeoutMs: 2500,
+      })
+      if (res?.ok) setTailscaleStatus(res)
+      return res || null
+    } catch {
+      return null
+    } finally {
+      setTailscaleLoading(false)
     }
   }, [])
 
@@ -4770,6 +4864,63 @@ export const AppProvider: React.FC<{
       return true
     },
     [connectByAssistCode, isSelfDeviceTarget, pushToast, startSession, updateSettings]
+  )
+
+  const connectSmartPeer = useCallback(
+    async (target: {
+      publicKeyHex?: string
+      directEndpoints?: Array<Record<string, any>>
+      wsUrl?: string
+      name?: string
+      codeId?: string
+    }): Promise<boolean> => {
+      const cached = target.publicKeyHex
+        ? knownPeerEndpoints.find((r) => r.publicKeyHex.toLowerCase() === target.publicKeyHex!.toLowerCase())
+        : undefined
+      const candidates: Array<Record<string, any> | string> = [
+        ...(Array.isArray(target.directEndpoints) ? target.directEndpoints : []),
+        ...(cached?.endpoints || []),
+        ...(target.wsUrl ? [target.wsUrl] : []),
+      ]
+      if (candidates.length === 0) {
+        pushToast('warning', '该设备暂无可用的直连地址')
+        return false
+      }
+      const probeFn = window.easyRemoteNative?.directProbeEndpoints
+      if (probeFn) {
+        pushToast('info', `正在探测 ${target.name || '对端设备'} 最优直连路径...`)
+        const probeRes = await probeFn(candidates, { timeoutMs: 1400 }).catch(() => null)
+        if (probeRes?.fastest?.wsUrl) {
+          return connectDirectUri(probeRes.fastest.wsUrl)
+        }
+        pushToast('error', `未探测到 ${target.name || '对端设备'} 的可达直连节点，请检查 Tailscale / 局域网或改用边缘信令`)
+        return false
+      }
+      const firstWs =
+        typeof candidates[0] === 'string'
+          ? candidates[0]
+          : String((candidates[0] as any)?.wsUrl || '')
+      return firstWs ? connectDirectUri(firstWs) : false
+    },
+    [connectDirectUri, knownPeerEndpoints, pushToast]
+  )
+
+  const connectWorkspaceBlindSignaling = useCallback(
+    async (baseUrl: string): Promise<boolean> => {
+      if (!workspaceCa?.configured || !workspaceCa.workspaceId) {
+        pushToast('error', '请先创建或加入零服务器设备组 (Root CA)')
+        return false
+      }
+      const built = buildWorkspaceRendezvousUrl(baseUrl, workspaceCa.workspaceId)
+      if (!built.ok) {
+        pushToast('error', built.error || '信令地址格式无效')
+        return false
+      }
+      updateSettings({ signalingUrl: built.wsUrl })
+      pushToast('success', `已接入工作区盲盒信令（房间 ${built.workspaceId}）`)
+      return true
+    },
+    [pushToast, updateSettings, workspaceCa?.configured, workspaceCa?.workspaceId]
   )
 
   const updateSession = useCallback((patch: Partial<RemoteSessionConfig>) => {
@@ -6170,6 +6321,12 @@ export const AppProvider: React.FC<{
         revokeWorkspaceDevice,
         revokeTrustedPeer,
         connectDirectUri,
+        tailscaleStatus,
+        tailscaleLoading,
+        refreshTailscaleStatus,
+        knownPeerEndpoints,
+        connectSmartPeer,
+        connectWorkspaceBlindSignaling,
         activeControlledSession,
         controlledSessions,
         disconnectControlledSession,

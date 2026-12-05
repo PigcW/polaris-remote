@@ -20,6 +20,15 @@ export interface RemotePeerSummary {
   publicKeyHex?: string
   fingerprint?: string
   workspaceId?: string
+  directEndpoints?: Array<{
+    kind: string
+    label?: string
+    host: string
+    port: number
+    wsUrl: string
+    dnsName?: string
+    meshProvider?: string
+  }>
   status: 'online' | 'controlled'
   ip: string
   connectedAt: number
@@ -45,6 +54,15 @@ export interface RegisterPayload {
   publicKeyHex?: string
   fingerprint?: string
   workspaceId?: string
+  directEndpoints?: Array<{
+    kind: string
+    label?: string
+    host: string
+    port: number
+    wsUrl: string
+    dnsName?: string
+    meshProvider?: string
+  }>
 }
 
 type SignalMessage = Record<string, any>

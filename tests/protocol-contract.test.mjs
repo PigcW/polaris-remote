@@ -68,15 +68,24 @@ import {
   buildDirectConnectUri,
   collectDirectConnectEndpoints,
   parseDirectConnectUri,
+  rankDirectCandidateUrls,
 } from '../shared/directConnect.mjs'
+import {
+  buildWorkspaceRendezvousUrl,
+  parseTailscaleStatusJson,
+} from '../shared/tailscale.mjs'
+import { probeDirectEndpoints } from '../runtime/subsystems/tailscaleService.mjs'
 import {
   createWorkspaceCa,
   importDeviceCertificate,
   isPeerTrusted,
   issueDeviceCertificate,
+  listKnownPeerEndpoints,
   listTrustedPeers,
   loadOrCreateDeviceIdentity,
   mergeWorkspaceCrl,
+  recordPeerEndpoints,
+  removeKnownPeerEndpoints,
   revokeTrustedPeer,
   revokeWorkspaceDevice,
   signPeerChallenge,
@@ -2020,13 +2029,32 @@ async function testZeroServerFoundation(tempHome) {
   assert.equal(parseDirectConnectUri('100.64.12.34:9446').wsUrl, 'ws://100.64.12.34:9446')
   assert.equal(parseDirectConnectUri('[240e:3b0::12]:9446').wsUrl, 'ws://[240e:3b0::12]:9446')
 
-  // 4. Live WS server preserves publicKeyHex, fingerprint, workspaceId & forwards peerAuth
+  // 4. Live WS server preserves publicKeyHex, fingerprint, workspaceId, directEndpoints & forwards peerAuth
   const srvPort = 22446 + Math.floor(Math.random() * 1000)
   const srvProc = await startIsolatedServer(tempHome, srvPort)
   const srvWsBase = `ws://127.0.0.1:${srvPort}`
   try {
     const health = await (await fetch(`http://127.0.0.1:${srvPort}${API_PATHS.HEALTH}`)).json()
     assert.ok(Array.isArray(health.directEndpoints))
+
+    const hostDirectEps = [
+      {
+        kind: 'mesh',
+        label: 'Tailscale 直连',
+        host: '100.64.22.10',
+        port: srvPort,
+        wsUrl: `ws://100.64.22.10:${srvPort}`,
+        dnsName: 'studio.tailnet.ts.net',
+        meshProvider: 'tailscale',
+      },
+      {
+        kind: 'lan',
+        label: '局域网直连',
+        host: '127.0.0.1',
+        port: srvPort,
+        wsUrl: srvWsBase,
+      },
+    ]
 
     const cHost = await openWs(srvWsBase)
     const cCtrl = await openWs(srvWsBase)
@@ -2037,9 +2065,13 @@ async function testZeroServerFoundation(tempHome) {
         codeId: '711111111',
         name: 'ZeroServer Host',
         os: 'macos',
+        runtime: 'electron',
+        allowAssist: false,
+        assistCode: 'SECRET99',
         publicKeyHex: idC.publicKeyHex,
         fingerprint: idC.fingerprint,
         workspaceId: wsC.workspaceId,
+        directEndpoints: hostDirectEps,
       })
     )
     cCtrl.ws.send(
@@ -2054,15 +2086,37 @@ async function testZeroServerFoundation(tempHome) {
         workspaceId: wsB.workspaceId,
       })
     )
-    await sleep(150)
+    await sleep(180)
 
+    const ctrlPeersMsg = [...cCtrl.messages].reverse().find((m) => m.type === WS_TYPES.PEERS_LIST)
+    const seenHost = ctrlPeersMsg?.peers?.find((p) => p.clientId === 'zs-host')
+    assert.ok(seenHost, 'Controller must receive zs-host in peers:list')
+    assert.equal(seenHost.directEndpoints?.[0]?.wsUrl, `ws://100.64.22.10:${srvPort}`)
+    assert.equal(seenHost.directEndpoints?.[0]?.meshProvider, 'tailscale')
+
+    const healthWithHost = await (await fetch(`http://127.0.0.1:${srvPort}${API_PATHS.HEALTH}`)).json()
+    assert.equal(healthWithHost.hostPeer?.clientId, 'zs-host')
+    assert.equal(healthWithHost.hostPeer?.workspaceId, wsC.workspaceId)
+
+    // Probe direct endpoints against live local WS server
+    const probeRes = await probeDirectEndpoints(
+      [
+        { kind: 'mesh', host: '100.64.254.254', port: srvPort, wsUrl: `ws://100.64.254.254:${srvPort}` },
+        { kind: 'lan', host: '127.0.0.1', port: srvPort, wsUrl: srvWsBase },
+      ],
+      { timeoutMs: 800 }
+    )
+    assert.equal(probeRes.fastest?.wsUrl, srvWsBase)
+    assert.equal(probeRes.fastest?.hostPeer?.clientId, 'zs-host')
+
+    // sameWorkspace + peerAuth bypasses assistCode on signaling while leaving autoAccept strictly false
     cCtrl.ws.send(
       JSON.stringify({
         type: WS_TYPES.SESSION_REQUEST,
         sessionId: 'zs_sess_1',
         targetClientId: 'zs-host',
         mode: 'control',
-        requireCode: false,
+        requireCode: true,
         peerAuth: {
           publicKeyHex: idB.publicKeyHex,
           fingerprint: idB.fingerprint,
@@ -2077,6 +2131,8 @@ async function testZeroServerFoundation(tempHome) {
     assert.ok(incoming, 'Host must receive SESSION_INCOMING')
     assert.equal(incoming.fromPublicKeyHex, idB.publicKeyHex)
     assert.equal(incoming.fromWorkspaceId, wsB.workspaceId)
+    assert.equal(incoming.sameWorkspace, true)
+    assert.equal(incoming.autoAccept, false, 'Workspace signaling must never bypass client Ed25519 verification via autoAccept')
     assert.equal(incoming.peerAuth?.publicKeyHex, idB.publicKeyHex)
     assert.equal(incoming.peerAuth?.deviceCert?.payload?.workspaceId, wsB.workspaceId)
     cHost.ws.close()
@@ -2085,7 +2141,106 @@ async function testZeroServerFoundation(tempHome) {
     srvProc.kill('SIGKILL')
   }
 
-  console.log('[PASS] 12. Zero-server foundation (Ed25519 Workspace Root CA, CRL gossip, mesh endpoints & WS peerAuth)')
+  // 5. Native Tailscale parser, blind workspace rendezvous URL, and persistent endpoint address book
+  const tsParsed = parseTailscaleStatusJson(
+    {
+      BackendState: 'Running',
+      CurrentTailnet: { Name: 'polaris.ts.net', MagicDNSSuffix: 'polaris.ts.net.' },
+      Self: {
+        ID: 'self-node',
+        HostName: 'mac-studio',
+        DNSName: 'mac-studio.polaris.ts.net.',
+        TailscaleIPs: ['100.64.10.2', 'fd7a:115c:a1e0::2'],
+        OS: 'macos',
+        Online: true,
+      },
+      Peer: {
+        peerOff: {
+          ID: 'peer-off',
+          HostName: 'alpha-linux',
+          DNSName: 'alpha.polaris.ts.net.',
+          TailscaleIPs: ['100.64.10.9'],
+          OS: 'linux',
+          Online: false,
+          Active: false,
+        },
+        peerOn: {
+          ID: 'peer-on',
+          HostName: 'macbook-pro',
+          DNSName: 'mbp.polaris.ts.net.',
+          TailscaleIPs: ['100.64.10.5', 'fd7a:115c:a1e0::5'],
+          OS: 'macos',
+          Online: true,
+          Active: true,
+          CurAddr: '203.0.113.8:41641',
+        },
+      },
+    },
+    { polarisPort: 9446 }
+  )
+  assert.equal(tsParsed.running, true)
+  assert.equal(tsParsed.tailnetName, 'polaris.ts.net')
+  assert.equal(tsParsed.self?.dnsName, 'mac-studio.polaris.ts.net')
+  assert.equal(tsParsed.self?.wsUrl, 'ws://100.64.10.2:9446')
+  assert.equal(tsParsed.peers.length, 2)
+  assert.equal(tsParsed.peers[0].id, 'peer-on')
+  assert.equal(tsParsed.peers[0].wsUrl, 'ws://100.64.10.5:9446')
+
+  const validWsUrl = buildWorkspaceRendezvousUrl('https://edge.example.com', 'ws_12345678')
+  assert.equal(validWsUrl.ok, true)
+  assert.equal(validWsUrl.wsUrl, 'wss://edge.example.com/ws?workspaceId=ws_12345678')
+  assert.equal(buildWorkspaceRendezvousUrl('https://edge.example.com', 'bad').ok, false)
+
+  const ranked = rankDirectCandidateUrls(
+    [
+      { kind: 'ipv6', host: '240e::1', port: 9446, wsUrl: 'ws://[240e::1]:9446' },
+      { kind: 'lan', host: '192.168.1.9', port: 9446, wsUrl: 'ws://192.168.1.9:9446' },
+      { kind: 'mesh', host: '100.64.10.5', port: 9446, wsUrl: 'ws://100.64.10.5:9446' },
+      'ws://100.64.10.5:9446',
+    ],
+    { preferLanFirst: true }
+  )
+  assert.equal(ranked.length, 3)
+  assert.equal(ranked[0].kind, 'lan')
+  assert.equal(ranked[1].kind, 'mesh')
+
+  const savedRec = recordPeerEndpoints(
+    {
+      publicKeyHex: idC.publicKeyHex,
+      fingerprint: idC.fingerprint,
+      workspaceId: wsC.workspaceId,
+      name: 'Office Mac Studio',
+      os: 'macos',
+      endpoints: [
+        { kind: 'lan', host: '192.168.1.50', port: 9446, wsUrl: 'ws://192.168.1.50:9446' },
+      ],
+    },
+    { baseDir: dirA }
+  )
+  assert.equal(savedRec?.endpoints.length, 1)
+  const mergedRec = recordPeerEndpoints(
+    {
+      publicKeyHex: idC.publicKeyHex,
+      name: 'Office Mac Studio',
+      endpoints: [
+        {
+          kind: 'mesh',
+          host: '100.64.10.5',
+          port: 9446,
+          wsUrl: 'ws://100.64.10.5:9446',
+          meshProvider: 'tailscale',
+        },
+      ],
+    },
+    { baseDir: dirA }
+  )
+  assert.equal(mergedRec?.endpoints.length, 2)
+  assert.equal(mergedRec?.endpoints[0].kind, 'mesh')
+  assert.equal(listKnownPeerEndpoints({ workspaceId: wsC.workspaceId, baseDir: dirA }).length, 1)
+  assert.equal(removeKnownPeerEndpoints(idC.publicKeyHex, { baseDir: dirA }).removed, true)
+  assert.equal(listKnownPeerEndpoints({ baseDir: dirA }).length, 0)
+
+  console.log('[PASS] 12. Zero-server foundation (Ed25519 Workspace Root CA, Tailscale, endpoint gossip & blind WS)')
 }
 
 async function main() {

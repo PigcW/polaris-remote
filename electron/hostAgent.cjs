@@ -83,6 +83,7 @@ class HostAgent {
           portScannerMod,
           peerTrustMod,
           directConnectMod,
+          tailscaleMod,
         ] = await Promise.all([
           this.ensureCoreSubsystems(),
           import('../runtime/subsystems/fileTransferEngine.mjs'),
@@ -96,6 +97,7 @@ class HostAgent {
           import('../runtime/subsystems/portScanner.mjs'),
           import('../shared/peerTrust.mjs'),
           import('../shared/directConnect.mjs'),
+          import('../runtime/subsystems/tailscaleService.mjs'),
         ])
         return {
           ...core,
@@ -117,6 +119,7 @@ class HostAgent {
           portScanner: portScannerMod,
           peerTrust: peerTrustMod,
           directConnect: directConnectMod,
+          tailscaleService: tailscaleMod,
         }
       })()
     }
@@ -313,12 +316,55 @@ class HostAgent {
       encryptSecret: subs.configStore.encryptSecret,
       decryptSecret: subs.configStore.decryptSecret,
     })
+    const directEndpoints = subs.directConnect.collectDirectConnectEndpoints({
+      port: 9446,
+      interfaces: os.networkInterfaces(),
+    })
+    let tailscaleSummary = null
+    try {
+      const ts = await subs.tailscaleService.getTailscaleStatus({
+        polarisPort: 9446,
+        probePolaris: false,
+        timeoutMs: 800,
+      })
+      tailscaleSummary = {
+        installed: Boolean(ts.installed),
+        running: Boolean(ts.running),
+        tailnetName: ts.tailnetName || '',
+        ipv4: ts.self?.ipv4 || '',
+        dnsName: ts.self?.dnsName || '',
+      }
+      if (ts.running && ts.self) {
+        if (ts.self.wsUrl && !directEndpoints.some((ep) => ep.wsUrl === ts.self.wsUrl)) {
+          directEndpoints.unshift({
+            kind: 'mesh',
+            label: 'Tailscale 直连',
+            host: ts.self.ipv4 || ts.self.dnsName,
+            port: 9446,
+            wsUrl: ts.self.wsUrl,
+            iface: 'tailscale',
+            meshProvider: 'tailscale',
+            ...(ts.self.dnsName ? { dnsName: ts.self.dnsName } : {}),
+          })
+        } else if (ts.self.dnsName) {
+          for (const ep of directEndpoints) {
+            if (ep.host === ts.self.ipv4 && !ep.dnsName) {
+              ep.dnsName = ts.self.dnsName
+              ep.meshProvider = 'tailscale'
+            }
+          }
+        }
+      }
+    } catch {
+      // non-fatal tailscale status check
+    }
     return {
       ok: true,
       publicKeyHex: id.publicKeyHex,
       fingerprint: id.fingerprint,
-      directEndpoints: subs.directConnect.collectDirectConnectEndpoints({ port: 9446, interfaces: os.networkInterfaces() }),
+      directEndpoints,
       workspace: subs.peerTrust.getWorkspaceState(),
+      ...(tailscaleSummary ? { tailscale: tailscaleSummary } : {}),
     }
   }
 
@@ -407,6 +453,27 @@ class HostAgent {
     return subs.peerTrust.revokeWorkspaceDevice(publicKeyHex, {
       decryptSecret: subs.configStore.decryptSecret,
     })
+  }
+
+  async getTailscaleStatus(opts = {}) {
+    const subs = await this.ensureSubsystems()
+    return subs.tailscaleService.getTailscaleStatus(opts || {})
+  }
+
+  async peerRecordEndpoints(record = {}) {
+    const subs = await this.ensureSubsystems()
+    const saved = subs.peerTrust.recordPeerEndpoints(record || {})
+    return { ok: Boolean(saved), record: saved, records: subs.peerTrust.listKnownPeerEndpoints() }
+  }
+
+  async peerListEndpoints(opts = {}) {
+    const subs = await this.ensureSubsystems()
+    return { ok: true, records: subs.peerTrust.listKnownPeerEndpoints(opts || {}) }
+  }
+
+  async probeDirectEndpoints(endpoints = [], opts = {}) {
+    const subs = await this.ensureSubsystems()
+    return subs.tailscaleService.probeDirectEndpoints(endpoints, opts || {})
   }
 
   async collectMetrics() {

@@ -71,6 +71,29 @@ export interface PeerAuthVerificationResult {
   reason?: string
 }
 
+export interface PeerEndpointEntry {
+  kind: 'mesh' | 'lan' | 'ipv6'
+  label: string
+  host: string
+  port: number
+  wsUrl: string
+  dnsName?: string
+  meshProvider?: 'tailscale' | 'generic'
+  updatedAt: number
+}
+
+export interface PeerEndpointRecord {
+  publicKeyHex: string
+  fingerprint: string
+  workspaceId: string
+  name: string
+  os: string
+  clientId: string
+  source: string
+  updatedAt: number
+  endpoints: PeerEndpointEntry[]
+}
+
 export function normalizePublicKeyHex(publicKeyHex: string): string
 export function computePublicKeyFingerprint(publicKeyHex: string): string
 export function computeWorkspaceId(rootPublicKeyHex: string): string
@@ -193,3 +216,29 @@ export function verifyIncomingPeerAuth(params: {
   nowMs?: number
   maxSkewMs?: number
 }): PeerAuthVerificationResult
+
+export function recordPeerEndpoints(
+  record: {
+    publicKeyHex: string
+    fingerprint?: string
+    workspaceId?: string
+    name?: string
+    os?: string
+    clientId?: string
+    source?: string
+    updatedAt?: number
+    endpoints: Array<Partial<PeerEndpointEntry>>
+  },
+  options?: { baseDir?: string }
+): PeerEndpointRecord | null
+
+export function listKnownPeerEndpoints(options?: {
+  workspaceId?: string
+  publicKeyHex?: string
+  baseDir?: string
+}): PeerEndpointRecord[]
+
+export function removeKnownPeerEndpoints(
+  publicKeyHex: string,
+  options?: { baseDir?: string }
+): { ok: boolean; removed: boolean }

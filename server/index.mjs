@@ -98,6 +98,52 @@ function checkAuthRequest(req, reqUrl) {
 
 // Relay credential helpers handled by relayPoolService (multi-node + Cloudflare Realtime TURN)
 
+function sanitizeDirectEndpoints(list) {
+  if (!Array.isArray(list)) return []
+  const seen = new Set()
+  const out = []
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue
+    const wsUrl = String(item.wsUrl || '').trim().slice(0, 256)
+    if (!/^wss?:\/\/[^/\s]+/i.test(wsUrl) || seen.has(wsUrl)) continue
+    seen.add(wsUrl)
+    const kind = item.kind === 'lan' || item.kind === 'ipv6' || item.kind === 'mesh' ? item.kind : 'mesh'
+    const host = String(item.host || '').trim().slice(0, 128)
+    const port = Math.max(1, Math.min(65535, Number(item.port) || 9446))
+    const label = String(item.label || '').trim().slice(0, 64)
+    const dnsName = item.dnsName ? String(item.dnsName).trim().slice(0, 128) : ''
+    const meshProvider =
+      item.meshProvider === 'tailscale' || item.meshProvider === 'generic' ? item.meshProvider : ''
+    out.push({
+      kind,
+      ...(label ? { label } : {}),
+      host,
+      port,
+      wsUrl,
+      ...(dnsName ? { dnsName } : {}),
+      ...(meshProvider ? { meshProvider } : {}),
+    })
+    if (out.length >= 8) break
+  }
+  return out
+}
+
+function getLocalHostPeerSummary() {
+  const candidates = Array.from(peersByClientId.values()).filter((p) => !p.ephemeral)
+  const preferred =
+    candidates.find((p) => p.runtime === 'electron' && p.publicKeyHex) ||
+    candidates.find((p) => p.runtime === 'electron') ||
+    candidates[0]
+  if (!preferred) return null
+  return {
+    clientId: preferred.clientId,
+    name: preferred.name,
+    publicKeyHex: preferred.publicKeyHex || '',
+    fingerprint: preferred.fingerprint || '',
+    workspaceId: preferred.workspaceId || '',
+  }
+}
+
 function sanitizePeer(p) {
   return {
     clientId: p.clientId,
@@ -118,6 +164,7 @@ function sanitizePeer(p) {
     publicKeyHex: p.publicKeyHex || '',
     fingerprint: p.fingerprint || '',
     workspaceId: p.workspaceId || '',
+    directEndpoints: Array.isArray(p.directEndpoints) ? p.directEndpoints : [],
     status: p.status,
     ip: p.ip,
     connectedAt: p.connectedAt,
@@ -255,6 +302,9 @@ function handleSessionRequest(ws, selfPeer, msg) {
   const sameAccount = Boolean(
     selfPeer.accountId && target.accountId && selfPeer.accountId === target.accountId
   )
+  const sameWorkspace = Boolean(
+    selfPeer.workspaceId && target.workspaceId && selfPeer.workspaceId === target.workspaceId
+  )
   if (sameAccount && target.allowSameAccountControl === false) {
     sendJson(ws, {
       type: WS_TYPES.SESSION_ERROR,
@@ -268,8 +318,11 @@ function handleSessionRequest(ws, selfPeer, msg) {
   const bypassCodeForSameAccount = Boolean(
     msg.requireCode && sameAccount && target.allowSameAccountControl !== false && !msg.assistCode
   )
+  const bypassCodeForWorkspace = Boolean(
+    msg.requireCode && sameWorkspace && msg.peerAuth?.publicKeyHex && !msg.assistCode
+  )
 
-  if (msg.requireCode && !bypassCodeForSameAccount) {
+  if (msg.requireCode && !bypassCodeForSameAccount && !bypassCodeForWorkspace) {
     if (!target.allowAssist) {
       sendJson(ws, {
         type: WS_TYPES.SESSION_ERROR,
@@ -296,11 +349,18 @@ function handleSessionRequest(ws, selfPeer, msg) {
   const matchedCode = Boolean(
     msg.requireCode &&
       !bypassCodeForSameAccount &&
+      !bypassCodeForWorkspace &&
       target.assistCode &&
       String(msg.assistCode || '').toUpperCase() === target.assistCode.toUpperCase()
   )
   const autoAccept = (sameAccount && target.allowSameAccountControl !== false) || matchedCode
-  const reason = sameAccount ? 'same_account' : matchedCode ? 'assist_code' : 'confirmation'
+  const reason = sameAccount
+    ? 'same_account'
+    : matchedCode
+      ? 'assist_code'
+      : sameWorkspace
+        ? 'workspace_ca'
+        : 'confirmation'
   const existingActive = roomManager.getActiveRoomForControlled(target.clientId)
 
   const { room, displacedRoom } = roomManager.createRoom({
@@ -308,7 +368,7 @@ function handleSessionRequest(ws, selfPeer, msg) {
     controllerClientId: selfPeer.clientId,
     controlledClientId: target.clientId,
     mode: msg.mode || 'control',
-    requireCode: Boolean(msg.requireCode && !bypassCodeForSameAccount),
+    requireCode: Boolean(msg.requireCode && !bypassCodeForSameAccount && !bypassCodeForWorkspace),
     deferTakeover: !autoAccept,
   })
 
@@ -335,6 +395,7 @@ function handleSessionRequest(ws, selfPeer, msg) {
     fromPublicKeyHex: selfPeer.publicKeyHex || '',
     fromFingerprint: selfPeer.fingerprint || '',
     fromWorkspaceId: selfPeer.workspaceId || '',
+    sameWorkspace,
     peerAuth: msg.peerAuth || null,
     mode: room.mode,
     sameAccount,
@@ -386,6 +447,7 @@ const server = http.createServer(async (req, res) => {
         version: APP_VERSION,
         turnEnabled: relayPool.hasAnyTurn(),
         directEndpoints: collectDirectConnectEndpoints({ port: PORT }),
+        hostPeer: getLocalHostPeerSummary(),
         authMode: commercialExt.authEnabled ? 'account' : AUTH_TOKEN ? 'token' : 'open',
         authenticated: false,
       })
@@ -401,6 +463,7 @@ const server = http.createServer(async (req, res) => {
       secondScreenSessions: secondScreenHub.secondScreenSessions.size,
       lanIps: getLanIps(),
       directEndpoints: collectDirectConnectEndpoints({ port: PORT }),
+      hostPeer: getLocalHostPeerSummary(),
       turnEnabled: relayPool.hasAnyTurn(),
       authMode: commercialExt.authEnabled ? 'account' : AUTH_TOKEN ? 'token' : 'open',
       authenticated: true,
@@ -654,6 +717,7 @@ wss.on('connection', (ws, req) => {
         publicKeyHex: normalizePublicKeyHex(msg.publicKeyHex),
         fingerprint: String(msg.fingerprint || '').trim(),
         workspaceId: String(msg.workspaceId || '').trim(),
+        directEndpoints: sanitizeDirectEndpoints(msg.directEndpoints),
         status: activeHostRoom ? 'controlled' : existing?.status || 'online',
         ip: remoteIp,
         connectedAt: existing?.connectedAt || Date.now(),
@@ -724,6 +788,9 @@ wss.on('connection', (ws, req) => {
       }
       if (typeof msg.workspaceId === 'string') {
         selfPeer.workspaceId = msg.workspaceId.trim()
+      }
+      if (Array.isArray(msg.directEndpoints)) {
+        selfPeer.directEndpoints = sanitizeDirectEndpoints(msg.directEndpoints)
       }
       authService.recordBoundDevice(selfPeer)
       broadcastPeers()

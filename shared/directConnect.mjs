@@ -35,7 +35,7 @@ export function classifyDirectIp(address, ifaceName = '') {
       return { kind: 'ipv6', label: 'IPv6 直连', host: clean }
     }
     if ((lower.startsWith('fc') || lower.startsWith('fd')) && (meshIface || lower.startsWith('fd7a:115c:a1e0:'))) {
-      return { kind: 'mesh', label: '组网 IPv6 (Tailscale)', host: clean }
+      return { kind: 'mesh', label: '组网 IPv6 (Tailscale)', host: clean, meshProvider: 'tailscale' }
     }
     return null
   }
@@ -44,11 +44,16 @@ export function classifyDirectIp(address, ifaceName = '') {
     return null
   }
   if (isCgnat100(clean)) {
-    return { kind: 'mesh', label: 'Tailscale / EasyTier 组网', host: clean }
+    return { kind: 'mesh', label: 'Tailscale / EasyTier 组网', host: clean, meshProvider: 'tailscale' }
   }
   if (isRfc1918(clean)) {
     if (meshIface) {
-      return { kind: 'mesh', label: '虚拟组网穿透', host: clean }
+      return {
+        kind: 'mesh',
+        label: '虚拟组网穿透',
+        host: clean,
+        meshProvider: /tailscale/i.test(String(ifaceName || '')) ? 'tailscale' : 'generic',
+      }
     }
     return { kind: 'lan', label: '局域网 LAN', host: clean }
   }
@@ -93,6 +98,7 @@ export function collectDirectConnectEndpoints({ port = 9446, interfaces = null }
         port: resolvedPort,
         wsUrl,
         iface: ifaceName,
+        ...(cls.meshProvider ? { meshProvider: cls.meshProvider } : {}),
       })
     }
   }
@@ -214,4 +220,86 @@ export function parseDirectConnectUri(raw) {
   }
 
   return { ok: false }
+}
+
+/**
+ * Deduplicates and ranks direct candidate URLs (`mesh -> lan -> ipv6` by default, or `lan -> mesh -> ipv6`).
+ */
+export function rankDirectCandidateUrls(endpoints = [], { preferLanFirst = false } = {}) {
+  const priorityMap = preferLanFirst ? { lan: 0, mesh: 1, ipv6: 2 } : { mesh: 0, lan: 1, ipv6: 2 }
+  const seen = new Set()
+  const ranked = []
+
+  for (const item of Array.isArray(endpoints) ? endpoints : []) {
+    if (!item) continue
+    let rawWs = ''
+    let kind = 'mesh'
+    let label = ''
+    let host = ''
+    let port = 9446
+    let meshProvider = ''
+    let dnsName = ''
+
+    if (typeof item === 'string') {
+      const parsed = parseDirectConnectUri(item)
+      if (!parsed.ok || !parsed.wsUrl) continue
+      rawWs = parsed.wsUrl
+      host = parsed.host || ''
+      port = parsed.port || 9446
+      const cls = classifyDirectIp(host)
+      kind = cls?.kind || (host.endsWith('.ts.net') ? 'mesh' : 'lan')
+      label = cls?.label || (host.endsWith('.ts.net') ? 'Tailscale MagicDNS' : '直连地址')
+      if (cls?.meshProvider || host.endsWith('.ts.net')) meshProvider = 'tailscale'
+    } else if (typeof item === 'object') {
+      rawWs = String(item.wsUrl || '').trim()
+      if (!rawWs && item.host) {
+        const cleanHost = String(item.host).replace(/^\[|\]$/g, '').trim()
+        const cleanPort = Math.max(1, Math.min(65535, Number(item.port) || 9446))
+        rawWs = `ws://${cleanHost.includes(':') ? `[${cleanHost}]` : cleanHost}:${cleanPort}`
+      }
+      if (!rawWs) continue
+      try {
+        const u = new URL(rawWs)
+        host = u.hostname.replace(/^\[|\]$/g, '')
+        port = Number(u.port || item.port || (u.protocol === 'wss:' ? 443 : 9446))
+      } catch {
+        continue
+      }
+      kind = item.kind === 'lan' || item.kind === 'ipv6' || item.kind === 'mesh' ? item.kind : 'mesh'
+      label = String(item.label || (kind === 'mesh' ? 'Mesh 直连' : kind === 'lan' ? '局域网直连' : 'IPv6 直连'))
+      meshProvider = item.meshProvider ? String(item.meshProvider) : ''
+      dnsName = item.dnsName ? String(item.dnsName) : ''
+    }
+
+    if (!rawWs || seen.has(rawWs)) continue
+    seen.add(rawWs)
+
+    let healthUrl = ''
+    try {
+      const u = new URL(rawWs)
+      const proto = u.protocol === 'wss:' ? 'https:' : 'http:'
+      healthUrl = `${proto}//${u.host}/health`
+    } catch {
+      continue
+    }
+
+    ranked.push({
+      wsUrl: rawWs,
+      healthUrl,
+      kind,
+      label,
+      host,
+      port,
+      ...(meshProvider ? { meshProvider } : {}),
+      ...(dnsName ? { dnsName } : {}),
+    })
+  }
+
+  ranked.sort((a, b) => {
+    const pa = priorityMap[a.kind] ?? 9
+    const pb = priorityMap[b.kind] ?? 9
+    if (pa !== pb) return pa - pb
+    return a.wsUrl.localeCompare(b.wsUrl)
+  })
+  return ranked
 }

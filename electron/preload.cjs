@@ -162,6 +162,11 @@ contextBridge.exposeInMainWorld('easyRemoteNative', {
   peerImportCert: (bundle) => ipcRenderer.invoke('native:peerImportCert', bundle),
   peerRevokeWorkspaceDevice: (publicKeyHex) =>
     ipcRenderer.invoke('native:peerRevokeWorkspaceDevice', publicKeyHex),
+  tailscaleGetStatus: (opts) => ipcRenderer.invoke('native:tailscaleGetStatus', opts),
+  peerRecordEndpoints: (record) => ipcRenderer.invoke('native:peerRecordEndpoints', record),
+  peerListEndpoints: (opts) => ipcRenderer.invoke('native:peerListEndpoints', opts),
+  directProbeEndpoints: (endpoints, opts) =>
+    ipcRenderer.invoke('native:directProbeEndpoints', endpoints, opts),
   updateGetState: () => ipcRenderer.invoke('native:updateGetState'),
   updateCheck: (opts) => ipcRenderer.invoke('native:updateCheck', opts),
   updateDownload: (opts) => ipcRenderer.invoke('native:updateDownload', opts),

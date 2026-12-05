@@ -9,6 +9,7 @@ import {
   KeyRound,
   LogIn,
   Monitor,
+  RefreshCw,
   Search,
   Terminal as TerminalIcon,
   Trash2,
@@ -50,6 +51,10 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
     setActiveTab,
     signalingConnected,
     signalingRttMs,
+    tailscaleStatus,
+    tailscaleLoading,
+    refreshTailscaleStatus,
+    connectSmartPeer,
   } = useApp()
 
   const [query, setQuery] = useState('')
@@ -313,6 +318,48 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
             )}
           </div>
         </div>
+
+        {/* Native Tailscale Mesh Quick-Connect Strip */}
+        {tailscaleStatus?.running && tailscaleStatus.peers.some((p) => p.online) && (
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--er-border)] bg-[var(--er-surface)] px-3.5 py-2.5 shadow-[var(--er-card-shadow)]">
+            <div className="flex flex-wrap items-center gap-2 text-[12px]">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--er-text)]">
+                <span className="er-dot online" />
+                Tailscale 异地组网直连
+              </span>
+              {tailscaleStatus.peers
+                .filter((p) => p.online)
+                .slice(0, 4)
+                .map((peer) => (
+                  <button
+                    key={peer.id}
+                    type="button"
+                    onClick={() =>
+                      void connectSmartPeer({
+                        wsUrl: peer.wsUrl,
+                        name: peer.polarisName || peer.hostName,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[var(--er-border)] bg-[var(--er-bg)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--er-text)] hover:border-[var(--er-accent)]/45 hover:bg-[var(--er-hover)]"
+                  >
+                    <span>{peer.polarisName || peer.hostName}</span>
+                    <span className="font-metric text-[10.5px] text-[var(--er-text-3)]">
+                      {peer.polarisReachable ? `${peer.polarisRttMs}ms` : peer.ipv4}
+                    </span>
+                  </button>
+                ))}
+            </div>
+            <button
+              type="button"
+              disabled={tailscaleLoading}
+              onClick={() => void refreshTailscaleStatus({ probePolaris: true })}
+              className="inline-flex items-center gap-1 rounded-full border border-[var(--er-border)] bg-[var(--er-bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--er-text-2)] hover:text-[var(--er-text)] disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3 w-3 ${tailscaleLoading ? 'animate-spin' : ''}`} />
+              <span>{tailscaleLoading ? '探测中' : '扫描'}</span>
+            </button>
+          </div>
+        )}
 
         {/* Fanned 3D Perspective Screen-Snapshot Deck OR Real Onboarding Hub */}
         <div className="my-auto flex w-full flex-col py-1 xl:py-2 2xl:py-4">

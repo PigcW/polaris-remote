@@ -722,3 +722,152 @@ export function verifyIncomingPeerAuth({
     fingerprint: challenge.fingerprint,
   }
 }
+
+// ---------------------------------------------------------------------------
+// Persistent Peer Endpoint Address Book (Mesh / Tailscale / LAN / IPv6 Gossip)
+// ---------------------------------------------------------------------------
+
+function getPeerEndpointsPath(baseDir = '') {
+  return path.join(resolveBaseDir(baseDir), 'peer-endpoints.json')
+}
+
+function normalizeEndpointEntry(entry, defaultUpdatedAt) {
+  if (!entry || typeof entry !== 'object') return null
+  const wsUrl = String(entry.wsUrl || '').trim()
+  if (!/^wss?:\/\/[^/\s]+/i.test(wsUrl)) return null
+  const host = String(entry.host || '').trim()
+  const port = Math.max(1, Math.min(65535, Number(entry.port) || 9446))
+  const kind = entry.kind === 'lan' || entry.kind === 'ipv6' || entry.kind === 'mesh' ? entry.kind : 'mesh'
+  const meshProvider =
+    entry.meshProvider === 'tailscale' || entry.meshProvider === 'generic' ? entry.meshProvider : undefined
+  const dnsName = entry.dnsName ? String(entry.dnsName).trim().slice(0, 128) : undefined
+  return {
+    kind,
+    label: String(entry.label || (kind === 'mesh' ? 'Mesh 直连' : kind === 'lan' ? '局域网 LAN' : 'IPv6 直连')).slice(0, 64),
+    host: host.slice(0, 128),
+    port,
+    wsUrl: wsUrl.slice(0, 256),
+    ...(dnsName ? { dnsName } : {}),
+    ...(meshProvider ? { meshProvider } : {}),
+    updatedAt: Number(entry.updatedAt) || defaultUpdatedAt,
+  }
+}
+
+function readPeerEndpointsDoc(baseDir = '') {
+  const doc = readJsonSafe(getPeerEndpointsPath(baseDir), { schema: 1, records: [] })
+  const list = Array.isArray(doc?.records) ? doc.records : []
+  return list
+    .map((r) => {
+      const pk = normalizePublicKeyHex(r?.publicKeyHex)
+      if (!pk) return null
+      const updatedAt = Number(r?.updatedAt) || Date.now()
+      const eps = (Array.isArray(r?.endpoints) ? r.endpoints : [])
+        .map((ep) => normalizeEndpointEntry(ep, updatedAt))
+        .filter(Boolean)
+        .slice(0, 8)
+      return {
+        publicKeyHex: pk,
+        fingerprint: String(r?.fingerprint || computePublicKeyFingerprint(pk)),
+        workspaceId: String(r?.workspaceId || ''),
+        name: String(r?.name || 'Polaris Peer'),
+        os: String(r?.os || 'unknown'),
+        clientId: String(r?.clientId || ''),
+        source: String(r?.source || 'gossip'),
+        updatedAt,
+        endpoints: eps,
+      }
+    })
+    .filter(Boolean)
+}
+
+export function recordPeerEndpoints(
+  {
+    publicKeyHex,
+    fingerprint = '',
+    workspaceId = '',
+    name = 'Polaris Peer',
+    os: peerOs = 'unknown',
+    clientId = '',
+    endpoints = [],
+    source = 'gossip',
+    updatedAt = Date.now(),
+  } = {},
+  { baseDir = '' } = {}
+) {
+  const cleanPub = normalizePublicKeyHex(publicKeyHex)
+  if (!cleanPub) return null
+  const ts = Number(updatedAt) || Date.now()
+  const incoming = (Array.isArray(endpoints) ? endpoints : [])
+    .map((ep) => normalizeEndpointEntry(ep, ts))
+    .filter(Boolean)
+  if (!incoming.length) return null
+
+  const records = readPeerEndpointsDoc(baseDir)
+  const idx = records.findIndex((r) => r.publicKeyHex === cleanPub)
+  const prev = idx >= 0 ? records[idx] : null
+
+  const byWs = new Map()
+  for (const ep of prev?.endpoints || []) {
+    byWs.set(ep.wsUrl, ep)
+  }
+  for (const ep of incoming) {
+    const old = byWs.get(ep.wsUrl)
+    if (!old || ep.updatedAt >= old.updatedAt) {
+      byWs.set(ep.wsUrl, ep)
+    }
+  }
+
+  const kindPriority = { mesh: 0, lan: 1, ipv6: 2 }
+  const mergedEndpoints = Array.from(byWs.values())
+    .sort((a, b) => {
+      const pa = kindPriority[a.kind] ?? 9
+      const pb = kindPriority[b.kind] ?? 9
+      if (pa !== pb) return pa - pb
+      return b.updatedAt - a.updatedAt
+    })
+    .slice(0, 8)
+
+  const merged = {
+    publicKeyHex: cleanPub,
+    fingerprint: String(fingerprint || prev?.fingerprint || computePublicKeyFingerprint(cleanPub)),
+    workspaceId: String(workspaceId || prev?.workspaceId || ''),
+    name: String(name || prev?.name || 'Polaris Peer'),
+    os: String(peerOs || prev?.os || 'unknown'),
+    clientId: String(clientId || prev?.clientId || ''),
+    source: String(source || prev?.source || 'gossip'),
+    updatedAt: Math.max(ts, Number(prev?.updatedAt) || 0),
+    endpoints: mergedEndpoints,
+  }
+
+  if (idx >= 0) records[idx] = merged
+  else records.unshift(merged)
+
+  records.sort((a, b) => b.updatedAt - a.updatedAt)
+  writeJsonAtomic(getPeerEndpointsPath(baseDir), { schema: 1, records: records.slice(0, 64) })
+  return merged
+}
+
+export function listKnownPeerEndpoints({ workspaceId = '', publicKeyHex = '', baseDir = '' } = {}) {
+  const cleanPub = publicKeyHex ? normalizePublicKeyHex(publicKeyHex) : ''
+  const cleanWs = String(workspaceId || '').trim()
+  return readPeerEndpointsDoc(baseDir)
+    .filter((r) => {
+      if (cleanPub && r.publicKeyHex !== cleanPub) return false
+      if (cleanWs && r.workspaceId !== cleanWs) return false
+      return true
+    })
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+}
+
+export function removeKnownPeerEndpoints(publicKeyHex, { baseDir = '' } = {}) {
+  const cleanPub = normalizePublicKeyHex(publicKeyHex)
+  if (!cleanPub) return { ok: true, removed: false }
+  const records = readPeerEndpointsDoc(baseDir)
+  const next = records.filter((r) => r.publicKeyHex !== cleanPub)
+  const removed = next.length !== records.length
+  if (removed) {
+    writeJsonAtomic(getPeerEndpointsPath(baseDir), { schema: 1, records: next })
+  }
+  return { ok: true, removed }
+}
+

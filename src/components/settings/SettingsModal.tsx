@@ -65,6 +65,12 @@ export const SettingsModal: React.FC = () => {
     importWorkspaceCert,
     revokeWorkspaceDevice,
     revokeTrustedPeer,
+    tailscaleStatus,
+    tailscaleLoading,
+    refreshTailscaleStatus,
+    knownPeerEndpoints,
+    connectSmartPeer,
+    connectWorkspaceBlindSignaling,
   } = useApp()
   const [wsNameInput, setWsNameInput] = useState('我的 Polaris 设备组')
   const [issuePubInput, setIssuePubInput] = useState('')
@@ -72,6 +78,7 @@ export const SettingsModal: React.FC = () => {
   const [issuedBundle, setIssuedBundle] = useState('')
   const [importBundleInput, setImportBundleInput] = useState('')
   const [revokePubInput, setRevokePubInput] = useState('')
+  const [blindSignalUrlInput, setBlindSignalUrlInput] = useState('')
   const [creatingWs, setCreatingWs] = useState(false)
   const [issuingCert, setIssuingCert] = useState(false)
   const [importingCert, setImportingCert] = useState(false)
@@ -901,6 +908,168 @@ export const SettingsModal: React.FC = () => {
                               )}
                             </div>
                           )}
+                        </div>
+                      )}
+
+                      {/* 原生 Tailscale 发现与直连 */}
+                      {isElectronRuntime && (
+                        <div className="space-y-2.5 rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] p-3 text-[11.5px]">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span className="font-semibold text-[var(--er-text)]">原生 Tailscale 异地直连</span>
+                              <span
+                                className={`rounded-full px-2 py-0.5 text-[10.5px] font-semibold ${
+                                  tailscaleStatus?.running
+                                    ? 'bg-[var(--er-online-tint)] text-[var(--er-online)]'
+                                    : 'bg-[var(--er-subtle)] text-[var(--er-text-3)]'
+                                }`}
+                              >
+                                {tailscaleStatus?.running
+                                  ? `已运行 · ${tailscaleStatus.tailnetName || 'Tailnet'}`
+                                  : tailscaleStatus?.installed === false
+                                    ? '未安装 Tailscale'
+                                    : '未连接'}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={tailscaleLoading}
+                              onClick={() => void refreshTailscaleStatus({ probePolaris: true })}
+                              className="inline-flex items-center gap-1 rounded-lg border border-[var(--er-border)] bg-[var(--er-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--er-text)] hover:bg-[var(--er-hover)] disabled:opacity-50"
+                            >
+                              <RefreshCw className={`h-3 w-3 ${tailscaleLoading ? 'animate-spin' : ''}`} />
+                              {tailscaleLoading ? '扫描中...' : '扫描 Tailscale 节点'}
+                            </button>
+                          </div>
+
+                          {tailscaleStatus?.running && tailscaleStatus.self && (
+                            <div className="font-metric text-[10.5px] text-[var(--er-text-3)]">
+                              本机 Tailscale IP：{tailscaleStatus.self.ipv4 || '—'}
+                              {tailscaleStatus.self.dnsName ? ` · MagicDNS: ${tailscaleStatus.self.dnsName}` : ''}
+                            </div>
+                          )}
+
+                          {tailscaleStatus?.running && tailscaleStatus.peers.length > 0 && (
+                            <div className="space-y-1.5 pt-1">
+                              {tailscaleStatus.peers
+                                .filter((p) => p.online)
+                                .slice(0, 8)
+                                .map((peer) => (
+                                  <div
+                                    key={peer.id}
+                                    className="flex items-center justify-between gap-2 rounded-lg border border-[var(--er-border)] bg-[var(--er-surface)] px-2.5 py-1.5"
+                                  >
+                                    <div className="min-w-0">
+                                      <div className="flex items-center gap-1.5">
+                                        <span className="truncate font-medium text-[var(--er-text)]">
+                                          {peer.polarisName || peer.hostName}
+                                        </span>
+                                        {peer.polarisReachable && (
+                                          <span className="rounded-full bg-[var(--er-online-tint)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--er-online)]">
+                                            Polaris 在线 · {peer.polarisRttMs}ms
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="font-metric truncate text-[10px] text-[var(--er-text-3)]">
+                                        {peer.ipv4 || peer.dnsName} {peer.curAddr ? `· ${peer.curAddr}` : peer.relay ? `· DERP(${peer.relay})` : ''}
+                                      </div>
+                                    </div>
+                                    {peer.wsUrl && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          void connectSmartPeer({
+                                            wsUrl: peer.wsUrl,
+                                            name: peer.polarisName || peer.hostName,
+                                          })
+                                        }
+                                        className="shrink-0 rounded-lg bg-[var(--er-accent-tint)] px-2.5 py-1 text-[11px] font-semibold text-[var(--er-accent)] hover:opacity-90"
+                                      >
+                                        Tailscale 直连
+                                      </button>
+                                    )}
+                                  </div>
+                                ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* 异地盲盒信令（Cloudflare Workers 免账号隔离撮合） */}
+                      <div className="space-y-2 rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] p-3 text-[11.5px]">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-[var(--er-text)]">
+                            异地无账号盲盒信令（Cloudflare Workers）
+                          </span>
+                          {settings.signalingUrl.includes('workspaceId=') && (
+                            <span className="rounded-full bg-[var(--er-online-tint)] px-2 py-0.5 text-[10px] font-semibold text-[var(--er-online)]">
+                              已隔离至当前工作区房间
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-[var(--er-text-3)]">
+                          未装 Tailscale 时，可填写自建 Cloudflare Workers 信令域名，按工作区 ID 盲盒隔离撮合（服务端不存账号密码）。
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            value={blindSignalUrlInput}
+                            onChange={(e) => setBlindSignalUrlInput(e.target.value)}
+                            placeholder="wss://your-polaris-edge.workers.dev/ws"
+                            className="font-metric min-w-0 flex-1 rounded-xl border border-[var(--er-border)] bg-[var(--er-surface)] px-2.5 py-1.5 text-[11px] text-[var(--er-text)]"
+                          />
+                          <button
+                            type="button"
+                            disabled={!workspaceCa?.configured || !blindSignalUrlInput.trim()}
+                            onClick={() => void connectWorkspaceBlindSignaling(blindSignalUrlInput.trim())}
+                            className="rounded-xl bg-[var(--er-cta-bg)] px-3 py-1.5 text-[11px] font-semibold text-[var(--er-cta-text)] disabled:opacity-50"
+                          >
+                            接入工作区盲盒信令
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* 跨网同步地址簿 */}
+                      {knownPeerEndpoints.length > 0 && (
+                        <div className="space-y-1.5 border-t border-[var(--er-border)] pt-2.5">
+                          <div className="text-[11.5px] font-medium text-[var(--er-text-2)]">
+                            已同步跨网地址簿（{knownPeerEndpoints.length}）
+                          </div>
+                          {knownPeerEndpoints.slice(0, 6).map((rec) => (
+                            <div
+                              key={rec.publicKeyHex}
+                              className="flex items-center justify-between gap-2 rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] px-3 py-2 text-[11.5px]"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="truncate font-medium text-[var(--er-text)]">{rec.name}</span>
+                                  {rec.endpoints.slice(0, 3).map((ep) => (
+                                    <span
+                                      key={ep.wsUrl}
+                                      className="rounded-md bg-[var(--er-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--er-text-2)]"
+                                    >
+                                      {ep.meshProvider === 'tailscale' ? 'Tailscale' : ep.kind.toUpperCase()}
+                                    </span>
+                                  ))}
+                                </div>
+                                <div className="font-metric truncate text-[10px] text-[var(--er-text-3)]">
+                                  {rec.endpoints[0]?.host}:{rec.endpoints[0]?.port} · {rec.fingerprint}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void connectSmartPeer({
+                                    publicKeyHex: rec.publicKeyHex,
+                                    directEndpoints: rec.endpoints,
+                                    name: rec.name,
+                                  })
+                                }
+                                className="shrink-0 rounded-lg bg-[var(--er-accent-tint)] px-2.5 py-1 text-[11px] font-semibold text-[var(--er-accent)] hover:opacity-90"
+                              >
+                                智能直连
+                              </button>
+                            </div>
+                          ))}
                         </div>
                       )}
 

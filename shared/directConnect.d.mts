@@ -5,6 +5,19 @@ export interface DirectConnectEndpoint {
   port: number
   wsUrl: string
   iface: string
+  meshProvider?: 'tailscale' | 'generic'
+  dnsName?: string
+}
+
+export interface RankedDirectCandidate {
+  wsUrl: string
+  healthUrl: string
+  kind: 'mesh' | 'lan' | 'ipv6'
+  label: string
+  host: string
+  port: number
+  meshProvider?: 'tailscale' | 'generic'
+  dnsName?: string
 }
 
 export interface ParsedDirectConnectUri {
@@ -41,3 +54,8 @@ export function buildDirectConnectUri(options: {
 }): string
 
 export function parseDirectConnectUri(raw: string): ParsedDirectConnectUri
+
+export function rankDirectCandidateUrls(
+  endpoints: Array<Partial<DirectConnectEndpoint> | string>,
+  options?: { preferLanFirst?: boolean }
+): RankedDirectCandidate[]

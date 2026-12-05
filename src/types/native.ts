@@ -142,6 +142,85 @@ export interface ScannedPortService {
   suggestedName: string
 }
 
+export interface PeerEndpointItem {
+  kind: 'mesh' | 'lan' | 'ipv6'
+  label: string
+  host: string
+  port: number
+  wsUrl: string
+  dnsName?: string
+  meshProvider?: 'tailscale' | 'generic'
+  updatedAt?: number
+}
+
+export interface KnownPeerEndpointRecord {
+  publicKeyHex: string
+  fingerprint: string
+  workspaceId: string
+  name: string
+  os: string
+  clientId: string
+  source: string
+  updatedAt: number
+  endpoints: PeerEndpointItem[]
+}
+
+export interface TailscalePeerNode {
+  id: string
+  hostName: string
+  dnsName: string
+  tailscaleIps: string[]
+  ipv4: string
+  ipv6: string
+  os: string
+  online: boolean
+  active: boolean
+  curAddr: string
+  relay: string
+  lastSeen: string
+  wsUrl: string
+  polarisHealthUrl: string
+  polarisReachable?: boolean
+  polarisRttMs?: number
+  polarisName?: string
+  polarisFingerprint?: string
+  polarisWorkspaceId?: string
+  polarisClientId?: string
+}
+
+export interface TailscaleStatusResult {
+  ok: boolean
+  installed?: boolean
+  backendState: string
+  running: boolean
+  tailnetName: string
+  magicDnsSuffix: string
+  self: TailscalePeerNode | null
+  peers: TailscalePeerNode[]
+  error?: string
+}
+
+export interface DirectEndpointProbeResult {
+  wsUrl: string
+  healthUrl: string
+  kind: 'mesh' | 'lan' | 'ipv6'
+  label: string
+  host: string
+  port: number
+  meshProvider?: 'tailscale' | 'generic'
+  dnsName?: string
+  rankIndex: number
+  reachable: boolean
+  rttMs: number | null
+  hostPeer?: {
+    clientId?: string
+    name?: string
+    publicKeyHex?: string
+    fingerprint?: string
+    workspaceId?: string
+  }
+}
+
 export interface EasyRemoteNativeBridge {
   isElectron: boolean
   platform: string
@@ -506,6 +585,13 @@ export interface EasyRemoteNativeBridge {
     fingerprint: string
     directEndpoints?: DirectConnectEndpoint[]
     workspace?: WorkspaceCaSummary
+    tailscale?: {
+      installed: boolean
+      running: boolean
+      tailnetName: string
+      ipv4: string
+      dnsName: string
+    }
   }>
   peerListTrusted?: () => Promise<{ ok: boolean; peers: TrustedPeerRecord[] }>
   peerTrust?: (peer: {
@@ -556,6 +642,35 @@ export interface EasyRemoteNativeBridge {
     ok: boolean
     workspace?: WorkspaceCaSummary
     crl?: Record<string, any>
+    error?: string
+  }>
+  tailscaleGetStatus?: (opts?: {
+    polarisPort?: number
+    probePolaris?: boolean
+    timeoutMs?: number
+    probeTimeoutMs?: number
+  }) => Promise<TailscaleStatusResult>
+  peerRecordEndpoints?: (record: {
+    publicKeyHex: string
+    fingerprint?: string
+    workspaceId?: string
+    name?: string
+    os?: string
+    clientId?: string
+    source?: string
+    endpoints: Array<Partial<PeerEndpointItem>>
+  }) => Promise<{ ok: boolean; record?: KnownPeerEndpointRecord | null; records?: KnownPeerEndpointRecord[]; error?: string }>
+  peerListEndpoints?: (opts?: {
+    workspaceId?: string
+    publicKeyHex?: string
+  }) => Promise<{ ok: boolean; records: KnownPeerEndpointRecord[]; error?: string }>
+  directProbeEndpoints?: (
+    endpoints: Array<Partial<PeerEndpointItem> | string>,
+    opts?: { timeoutMs?: number; preferLanFirst?: boolean }
+  ) => Promise<{
+    ok: boolean
+    results: DirectEndpointProbeResult[]
+    fastest: DirectEndpointProbeResult | null
     error?: string
   }>
   updateGetState?: () => Promise<{ ok: boolean; update?: UpdateViewModel; error?: string }>

@@ -1152,6 +1152,34 @@ function registerIpcHandlers(deps) {
       return { ok: false, error: err?.message || String(err) }
     }
   })
+  ipcMain.handle(IPC_CHANNELS.TAILSCALE_GET_STATUS, async (_ev, opts) => {
+    try {
+      return await getHostAgent().getTailscaleStatus(opts || {})
+    } catch (err) {
+      return { ok: false, installed: false, running: false, peers: [], error: err?.message || String(err) }
+    }
+  })
+  ipcMain.handle(IPC_CHANNELS.PEER_RECORD_ENDPOINTS, async (_ev, record) => {
+    try {
+      return await getHostAgent().peerRecordEndpoints(record || {})
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) }
+    }
+  })
+  ipcMain.handle(IPC_CHANNELS.PEER_LIST_ENDPOINTS, async (_ev, opts) => {
+    try {
+      return await getHostAgent().peerListEndpoints(opts || {})
+    } catch (err) {
+      return { ok: false, records: [], error: err?.message || String(err) }
+    }
+  })
+  ipcMain.handle(IPC_CHANNELS.DIRECT_PROBE_ENDPOINTS, async (_ev, endpoints, opts) => {
+    try {
+      return await getHostAgent().probeDirectEndpoints(endpoints || [], opts || {})
+    } catch (err) {
+      return { ok: false, results: [], fastest: null, error: err?.message || String(err) }
+    }
+  })
 
   // ---------------------------------------------------------------------------
   // 7. Signed DMG Auto-Updater (Ed25519 + Apple Developer ID Notarized)
